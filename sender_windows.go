@@ -28,6 +28,23 @@ type AckRequest struct {
 	MessageID string `json:"messageId"`
 	Table     string `json:"table"`
 	IsRoom    bool   `json:"isRoom"`
+	Mode      string `json:"mode"` // "request" or "send"
+}
+
+type DraftRequest struct {
+	ConvoKey string `json:"convoKey"`
+	Text     string `json:"text"`
+}
+
+type RoomNotifyRequest struct {
+	RoomKey string `json:"roomKey"`
+	Muted   bool   `json:"muted"`
+}
+
+type RoomLastSeenRequest struct {
+	MessageID string `json:"messageId"`
+	ChatKey   string `json:"chatKey"`
+	DateTime  string `json:"dateTime"`
 }
 
 type DeleteRequest struct {

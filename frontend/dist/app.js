@@ -168,6 +168,8 @@
     typingSentTimer: null,
     typingSentActive: false,
     unreadByConvo: new Map(),
+    ackRequested: new Set(),
+    lastSeenByMsgId: {},
     readSentIds: new Set(),
     freshIds: new Set(),
     imageCache: new Map(),
@@ -2298,8 +2300,15 @@
     if (list.has(key)) list.delete(key);
     else list.add(key);
     state.config.mutedConvos = Array.from(list);
+    const mutedAfter = list.has(key);
     renderSidebar();
     await api()?.SaveConfig(state.config);
+    // Room mute also syncs over the wire (cmd86) like the official client.
+    if (String(key).startsWith("room:")) {
+      try {
+        await api()?.SetRoomNotify({ roomKey: String(key).slice(5), muted: mutedAfter });
+      } catch (_) {}
+    }
   }
 
   function looksLikeRawGroupKey(s) {
@@ -3757,7 +3766,8 @@
         if (seenRaw || (m.isChatroom && m.readUsers)) {
           const timePart = seenRaw ? (seenRaw.includes(" ") ? seenRaw.split(" ").pop() : seenRaw) : "";
           const isMidnightPlaceholder = !timePart || /^00:00(:00)?$/.test(timePart.trim());
-          const readers = String(m.readUsers || "").split(",").map((s) => s.trim()).filter(Boolean);
+          const lastSeenNames = m.messageId ? state.lastSeenByMsgId?.[m.messageId] : null;
+          const readers = (lastSeenNames && lastSeenNames.length ? lastSeenNames : String(m.readUsers || "").split(",").map((s) => s.trim()).filter(Boolean));
           const seenLabel = m.isChatroom && readers.length
             ? `Seen by ${readers.slice(0, 3).map((n) => n.split(" ")[0]).join(", ")}${readers.length > 3 ? ` +${readers.length - 3}` : ""}`
             : (isMidnightPlaceholder ? "Seen" : `Seen ${formatClock(timePart) || seenRaw}`);
@@ -3769,7 +3779,7 @@
             peerMiniAv = `<span class="st-pill-dot"></span>`;
           }
           const seenTip = m.isChatroom && readers.length ? `Seen by ${readers.join(", ")}` : `Seen ${seenRaw}`;
-          statusSubHtml = `<div class="msg-status-sub seen" title="${esc(seenTip)}">${peerMiniAv}<span>${esc(seenLabel)}</span></div>`;
+          statusSubHtml = `<div class="msg-status-sub seen" title="${esc(seenTip)}" data-seen-msg="${esc(freshKey)}" style="cursor:pointer">${peerMiniAv}<span>${esc(seenLabel)}</span></div>`;
         } else if (m.isDelivered) {
           statusSubHtml = `<div class="msg-status-sub delivered" title="Delivered to recipient"><span>✓✓ Delivered</span></div>`;
         } else if (m.isServerDelivered) {
@@ -4206,6 +4216,16 @@
     renderTimeline(forceScrollBottom);
   }
 
+  let draftPersistTimer = null;
+  function persistDraft(key, text) {
+    if (!key) return;
+    if (draftPersistTimer) clearTimeout(draftPersistTimer);
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = null;
+      api()?.SetDraft({ convoKey: key, text: text || "" }).catch(() => {});
+    }, 400);
+  }
+
   function saveDraftForConvo(key) {
     if (!key) return;
     const text = $("composerInput")?.value || "";
@@ -4216,10 +4236,30 @@
     } else {
       state.drafts.delete(key);
     }
+    // Persist the text into the shared DB tables (official parity) so the
+    // draft survives restarts and is visible in the official client.
+    persistDraft(key, text);
   }
 
   function restoreDraftForConvo(key) {
-    const d = state.drafts.get(key);
+    let d = state.drafts.get(key);
+    if (!d && key) {
+      // Fall back to the DB-persisted draft loaded with contacts/rooms.
+      let dbText = "";
+      if (key.startsWith("dm:")) {
+        const peer = key.slice(3);
+        const c = (state.contacts || []).find(
+          (x) => String(x.displayName || "").trim().toLowerCase() === peer
+        );
+        dbText = c?.draftMessage || "";
+      } else if (key.startsWith("room:")) {
+        const r = (state.chatrooms || []).find(
+          (x) => "room:" + (x.key || x.newKey) === key || "room:" + x.key === key || "room:" + x.newKey === key
+        );
+        dbText = r?.draftMessage || "";
+      }
+      if (dbText) d = { text: dbText, replyTo: null, pendingAttaches: [] };
+    }
     const inp = $("composerInput");
     if (inp) {
       inp.value = d ? d.text : "";
@@ -4479,17 +4519,29 @@
 
   async function acknowledgeMessageByKey(msgKey) {
     const m = state.messages.find((x) => `${x.table}:${x.logId}` === msgKey);
-    if (!m || !m.messageId) return;
+    if (!m || !m.messageId || m.isAcknowledged) return;
     const cur = getActiveConversationObj();
     const chatKey = m.chatKey || (cur && cur.chatKey) || "";
+    // Official two-step flow: first click sends <acknowledge/> (request),
+    // the confirmation (<acknowledged/> sack=1) goes out on the next click
+    // once the message carries our outstanding request.
+    const requested = state.ackRequested?.has(msgKey);
+    const mode = requested || m.isAcknowledgement ? "send" : "request";
     try {
       await api().AcknowledgeMessage({
         chatKey,
         messageId: m.messageId,
         table: m.table || "",
         isRoom: Boolean(m.isChatroom),
+        mode,
       });
-      showToast("Acknowledged", "success", 1400);
+      if (mode === "request") {
+        (state.ackRequested ??= new Set()).add(msgKey);
+        showToast("Acknowledgement requested", "success", 1400);
+      } else {
+        showToast("Acknowledged", "success", 1400);
+      }
+      renderTimeline(false);
     } catch (err) {
       showToast(String(err).replace(/^Error:\s*/i, ""), "error", 3200);
     }
@@ -5238,6 +5290,7 @@
         setReplyTarget(null);
         setNeedAck(false);
         state.drafts.delete(state.activeConvo);
+        persistDraft(state.activeConvo, "");
         sendTypingState(false);
       } else {
         showToast(res.detail || "Sent", "success", 2000);
@@ -6990,6 +7043,22 @@
         return;
       }
 
+      const seenEl = e.target.closest("[data-seen-msg]");
+      if (seenEl) {
+        const m = state.messages.find((x) => `${x.table}:${x.logId}` === seenEl.dataset.seenMsg);
+        const cur = getActiveConversationObj();
+        if (m && m.isChatroom) {
+          api()
+            ?.RequestRoomLastSeen({
+              messageId: m.messageId,
+              chatKey: m.chatKey || (cur && cur.chatKey) || "",
+              dateTime: `${m.date || ""} ${m.time || ""}`.trim(),
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
       const retryBtn = e.target.closest("[data-retry-file]");
       if (retryBtn) {
         const fp = retryBtn.dataset.retryFile;
@@ -7191,6 +7260,7 @@
           $("composerInput").value = "";
           $("composerInput").style.height = "auto";
           state.drafts.delete(state.activeConvo);
+          persistDraft(state.activeConvo, "");
           sendTypingState(false);
         } else if (text) {
           await executeSend("chat", text);
@@ -8354,6 +8424,19 @@
     state.config = { ...state.config, ...(data.config || {}) };
     state.onlineOnly = state.config.peopleOnlineOnly !== false;
     state.messages = data.messages || [];
+    // Seed unread badges from persisted rows so they survive restarts
+    // (official derives recent-tab counts from DB is_unread).
+    {
+      const unread = new Map();
+      for (const m of state.messages) {
+        if (m.isUnread && !m.isOutgoing) {
+          const k = messageConvoKey(m);
+          unread.set(k, (unread.get(k) || 0) + 1);
+        }
+      }
+      state.unreadByConvo = unread;
+      if (state.activeConvo) state.unreadByConvo.delete(state.activeConvo);
+    }
     state.contacts = data.contacts || [];
     state.chatrooms = data.chatrooms || [];
     state.presets = data.presets || [];
@@ -8466,11 +8549,30 @@
       if (!ev || !ev.messageId) return;
       const msg = state.messages.find((m) => m.messageId === ev.messageId);
       if (!msg) return;
-      msg.isAcknowledged = true;
-      if (ev.acknowledgedUsers) msg.acknowledgedUsers = ev.acknowledgedUsers;
+      if (ev.acknowledgement) {
+        msg.isAcknowledgement = true;
+        msg.isAcknowledged = false;
+      } else {
+        msg.isAcknowledged = true;
+        if (ev.acknowledgedUsers) msg.acknowledgedUsers = ev.acknowledgedUsers;
+      }
       if (state.activeConvo && messageConvoKey(msg) === state.activeConvo) {
         renderTimeline(false);
       }
+    });
+
+    window.runtime.EventsOn("om:lastseen", (ev) => {
+      if (!ev || !ev.messageId || !Array.isArray(ev.names) || !ev.names.length) return;
+      state.lastSeenByMsgId = state.lastSeenByMsgId || {};
+      state.lastSeenByMsgId[ev.messageId] = ev.names;
+      let touched = false;
+      for (const m of state.messages) {
+        if (m.messageId === ev.messageId) {
+          m.readUsers = ev.names.join(", ");
+          touched = true;
+        }
+      }
+      if (touched && state.activeConvo) renderTimeline(false);
     });
 
     window.runtime.EventsOn("om:replace", (ev) => {

@@ -197,6 +197,8 @@ type XMPPCallbacks struct {
 	OnRoomListSync     func(body string, rsid int64)
 	OnRoomConfig       func(ev XMPPRoomConfigEvent)
 	OnReadSync         func(ev XMPPReadSyncEvent)
+	OnRoomNotify       func(roomBare string, notify bool)
+	OnRoomLastSeen     func(roomBare, msgID string, userIDs []string)
 	OnDisconnected     func(err error)
 }
 
@@ -267,6 +269,8 @@ type pendingIncomingFile struct {
 
 var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
 
+// cleanFileDescription is kept for display-side use only. The stored DB value
+// is the wire fdescription verbatim (official Actions.cs:8611).
 func cleanFileDescription(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -1365,13 +1369,15 @@ func (c *XMPPClient) handleIQ(iq rawIQ) {
 			return
 		}
 		sid := strings.TrimSpace(iq.SI.ID)
-		fname := strings.TrimSpace(iq.SI.File.OrgName)
+		// Official prefers SI File.Name and stores it verbatim minus ':' (Actions.cs:8608).
+		fname := strings.TrimSpace(iq.SI.File.Name)
 		if fname == "" {
-			fname = strings.TrimSpace(iq.SI.File.Name)
+			fname = strings.TrimSpace(iq.SI.File.OrgName)
 		}
 		if fname == "" {
 			fname = "attachment.bin"
 		}
+		fname = strings.ReplaceAll(fname, ":", "")
 		fname = filepath.Base(fname)
 		c.incomingMu.Lock()
 		if c.incomingFiles == nil {
@@ -1392,12 +1398,13 @@ func (c *XMPPClient) handleIQ(iq rawIQ) {
 			sum := sha1.Sum([]byte(sid + iq.From + targetForHash))
 			siHash = hex.EncodeToString(sum[:])
 		}
-		fileDesc := cleanFileDescription(iq.FDescription)
+		// Official stores fdescription verbatim (Actions.cs:8611); cleaning is display-side only.
+		fileDesc := iq.FDescription
 		if fileDesc == "" {
-			fileDesc = cleanFileDescription(iq.SI.FDescription)
+			fileDesc = iq.SI.FDescription
 		}
-		if fileDesc == "" {
-			fileDesc = cleanFileDescription(iq.SI.File.Desc)
+		if fileDesc == "" && iq.SI.File != nil {
+			fileDesc = iq.SI.File.Desc
 		}
 		siMsgID := strings.TrimSpace(iq.SI.MessageID)
 		if siMsgID == "" {
@@ -1747,6 +1754,31 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 				}
 			}
 			c.cb.OnReadSync(ev)
+		}
+		return
+	}
+	// Room notification toggle (cmd 86): keyed by To.Bare on the receiver side.
+	if rm.Cmd == "86" {
+		roomBare := bareJID(strings.TrimSpace(rm.To))
+		notify := strings.TrimSpace(rm.Body) == "1"
+		logFileRxLine("NOTIFYRX room=%s notify=%v from=%s", roomBare, notify, rm.From)
+		if c.cb.OnRoomNotify != nil && roomBare != "" {
+			c.cb.OnRoomNotify(roomBare, notify)
+		}
+		return
+	}
+	// Last-seen room users (cmd 126): body is ';'-joined user IDs.
+	if rm.Cmd == "126" {
+		roomBare := bareJID(strings.TrimSpace(rm.From))
+		var ids []string
+		for _, p := range strings.Split(strings.TrimSpace(rm.Body), ";") {
+			if p = strings.TrimSpace(p); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		logFileRxLine("LASTSEENRX room=%s id=%s users=%d", roomBare, rm.ID, len(ids))
+		if c.cb.OnRoomLastSeen != nil && roomBare != "" {
+			c.cb.OnRoomLastSeen(roomBare, strings.TrimSpace(rm.ID), ids)
 		}
 		return
 	}
@@ -2365,6 +2397,22 @@ func (c *XMPPClient) EnsureJoinedRoom(roomJID string) error {
 type GroupInviteTarget struct {
 	JID         string
 	DisplayName string
+	Status      string
+}
+
+// inviteStanza mirrors ExtendsGroupChat.InviteUser: dname goes on the <message>
+// element only when the target is offline or mobile; the <invite> carries no dname.
+func inviteStanza(roomBare, toBare, fromJID string, t GroupInviteTarget) string {
+	msgAttrs := fmt.Sprintf(`<message to='%s'`, xmlEscape(roomBare))
+	st := strings.ToLower(strings.TrimSpace(t.Status))
+	if st == "offline" || st == "mobile" {
+		msgAttrs += fmt.Sprintf(` dname='%s'`, xmlEscape(t.DisplayName))
+	}
+	msgAttrs += ">"
+	return fmt.Sprintf(
+		`%s<x xmlns='http://jabber.org/protocol/muc#user'><invite to='%s' from='%s'><reason/></invite></x></message>`,
+		msgAttrs, xmlEscape(toBare), xmlEscape(fromJID),
+	)
 }
 
 // SendChatRoomForm mirrors Output Messenger's ChatRoom.SendChatRoomForm (XEP-0045 muc#owner roomconfig IQ).
@@ -2416,7 +2464,7 @@ func (c *XMPPClient) SubmitRoomSettingsForm(roomJID, roomName string, owners, ad
 			`%s%s%s`+
 			`</x></query></iq>`,
 		xmlEscape(id), xmlEscape(c.myJID), xmlEscape(bare), xmlEscape(dt), editAttrs,
-		xmlEscape(strings.TrimSpace(roomName)),
+		xmlEscape(roomName),
 		buildField("muc#roomconfig_roomowners", owners),
 		buildField("muc#roomconfig_roomadmins", admins),
 		buildField("muc#roomconfig_roommembers", members),
@@ -2440,7 +2488,7 @@ func (c *XMPPClient) CreateGroupChat(roomJID, roomName, ownerID string, memberUs
 	// 1. Enter room as owner (matching Output Messenger's ExtendsGroupChat.EnterRoom — no from attr)
 	joinStanza := fmt.Sprintf(
 		`<presence to='%s/%s' owner='1' chatroom='1' chatroomname='%s' minify='1'><x xmlns='http://jabber.org/protocol/muc'/></presence>`,
-		xmlEscape(bare), xmlEscape(nick), xmlEscape(strings.TrimSpace(roomName)),
+		xmlEscape(bare), xmlEscape(nick), xmlEscape(roomName),
 	)
 	c.rememberRoomName(bare, roomName)
 	if err := c.sendRaw(joinStanza); err != nil {
@@ -2469,10 +2517,7 @@ func (c *XMPPClient) CreateGroupChat(roomJID, roomName, ownerID string, memberUs
 		if toBare == "" || strings.EqualFold(toBare, bareJID(c.myJID)) {
 			continue
 		}
-		invStanza := fmt.Sprintf(
-			`<message to='%s'><x xmlns='http://jabber.org/protocol/muc#user'><invite to='%s' from='%s' dname='%s'><reason/></invite></x></message>`,
-			xmlEscape(bare), xmlEscape(toBare), xmlEscape(c.myJID), xmlEscape(strings.TrimSpace(t.DisplayName)),
-		)
+		invStanza := inviteStanza(bare, toBare, c.myJID, t)
 		_ = c.sendRaw(invStanza)
 	}
 	return nil
@@ -2512,7 +2557,7 @@ func (c *XMPPClient) InviteGroupChatMembers(roomJID string, memberUserIDs []stri
 			if j == "" {
 				continue
 			}
-			parts = append(parts, strings.TrimSpace(t.DisplayName)+"||"+j)
+			parts = append(parts, t.DisplayName+"||"+j)
 		}
 		if len(parts) > 0 {
 			cmdStanza := fmt.Sprintf(
@@ -2529,10 +2574,7 @@ func (c *XMPPClient) InviteGroupChatMembers(roomJID string, memberUserIDs []stri
 		if toBare == "" || strings.EqualFold(toBare, bareJID(c.myJID)) {
 			continue
 		}
-		invStanza := fmt.Sprintf(
-			`<message to='%s'><x xmlns='http://jabber.org/protocol/muc#user'><invite to='%s' from='%s' dname='%s'><reason/></invite></x></message>`,
-			xmlEscape(bare), xmlEscape(toBare), xmlEscape(c.myJID), xmlEscape(strings.TrimSpace(t.DisplayName)),
-		)
+		invStanza := inviteStanza(bare, toBare, c.myJID, t)
 		_ = c.sendRaw(invStanza)
 	}
 	return nil
@@ -2770,7 +2812,11 @@ func (c *XMPPClient) SendReaction(toJID, origMsgID, emoji, tableName string, isR
 	return c.sendRaw(stanza)
 }
 
-func (c *XMPPClient) SendAck(toJID, origMsgID, tableName string, isRoom bool, rsid int64) error {
+// SendAckRequest sends the <acknowledge/> request (official SendAcknowledgeReport).
+func (c *XMPPClient) SendAckRequest(toJID, origMsgID, tableName string, isRoom bool, rsid int64) error {
+	if isRoom && strings.Contains(bareJID(toJID), "@conference.") && !strings.Contains(toJID, "/") {
+		toJID = bareJID(toJID) + "/" + c.roomOccupantNick()
+	}
 	msgType := "chat"
 	extra := ""
 	if isRoom {
@@ -2784,8 +2830,71 @@ func (c *XMPPClient) SendAck(toJID, origMsgID, tableName string, isRoom bool, rs
 		extra += fmt.Sprintf(` mtable='%s'`, xmlEscape(tableName))
 	}
 	stanza := fmt.Sprintf(
+		`<message to='%s' from='%s' type='%s'%s><x xmlns='jabber:x:event'><acknowledge/><id>%s</id></x></message>`,
+		xmlEscape(toJID), xmlEscape(c.myJID), msgType, extra, xmlEscape(origMsgID),
+	)
+	return c.sendRaw(stanza)
+}
+
+func (c *XMPPClient) SendAck(toJID, origMsgID, tableName string, isRoom bool, rsid int64, manual bool) error {
+	if isRoom && strings.Contains(bareJID(toJID), "@conference.") {
+		if !strings.Contains(toJID, "/") {
+			toJID = bareJID(toJID) + "/" + c.roomOccupantNick()
+		}
+	}
+	msgType := "chat"
+	extra := ""
+	if isRoom {
+		msgType = "groupchat"
+		extra = ` chatroom='1'`
+	}
+	if isRoom && rsid > 0 {
+		extra += fmt.Sprintf(` remoteserver='1' rsid='%d'`, rsid)
+	}
+	if tableName != "" {
+		extra += fmt.Sprintf(` mtable='%s'`, xmlEscape(tableName))
+	}
+	if manual {
+		extra += ` sack='1'`
+	}
+	stanza := fmt.Sprintf(
 		`<message to='%s' from='%s' type='%s'%s><x xmlns='jabber:x:event'><acknowledged/><id>%s</id></x></message>`,
 		xmlEscape(toJID), xmlEscape(c.myJID), msgType, extra, xmlEscape(origMsgID),
+	)
+	return c.sendRaw(stanza)
+}
+
+// SendRoomNotify mirrors ExtendsGroupChat.UpdateNotificaitonToServer (cmd 86).
+func (c *XMPPClient) SendRoomNotify(roomBare string, notify bool) error {
+	bare := bareJID(strings.TrimSpace(roomBare))
+	if bare == "" {
+		return errors.New("missing room JID")
+	}
+	to := bare
+	if strings.Contains(bare, "@conference.") {
+		to = bare + "/" + c.roomOccupantNick()
+	}
+	flag := "0"
+	if notify {
+		flag = "1"
+	}
+	stanza := fmt.Sprintf(
+		`<message type='custom' to='%s' from='%s' mt='5' cmd='86'><body>%s</body></message>`,
+		xmlEscape(to), xmlEscape(c.myJID), flag,
+	)
+	return c.sendRaw(stanza)
+}
+
+// RequestLastSeenRoomUsers mirrors ChatScriptHelper.GetLastseenUsers (cmd 126).
+func (c *XMPPClient) RequestLastSeenRoomUsers(messageID, roomBare string, msgTime time.Time) error {
+	bare := bareJID(strings.TrimSpace(roomBare))
+	if bare == "" || strings.TrimSpace(messageID) == "" {
+		return errors.New("missing room JID or message ID")
+	}
+	dt := msgTime.UTC().Format("2006-01-02 15:04:05")
+	stanza := fmt.Sprintf(
+		`<message type='custom' to='%s' id='%s' mt='5' cmd='126' dt='%s'/>`,
+		xmlEscape(bare), xmlEscape(messageID), xmlEscape(dt),
 	)
 	return c.sendRaw(stanza)
 }
@@ -3929,17 +4038,18 @@ func (c *XMPPClient) FetchVCard(targetJID string) (VCardInfo, error) {
 	if resp.Type == "error" || resp.VCard == nil {
 		return VCardInfo{}, errors.New("server returned no vCard")
 	}
-	email := strings.TrimSpace(resp.VCard.Email)
+	// Official reads vCard element values verbatim (Actions.cs:3688-3716); no trimming.
+	email := resp.VCard.Email
 	if email == "" {
-		email = strings.TrimSpace(resp.VCard.EmailUserID)
+		email = resp.VCard.EmailUserID
 	}
 	out := VCardInfo{
-		Nickname:  strings.TrimSpace(resp.VCard.Nickname),
-		GroupName: strings.TrimSpace(resp.VCard.GroupName),
-		Title:     strings.TrimSpace(resp.VCard.Title),
+		Nickname:  resp.VCard.Nickname,
+		GroupName: resp.VCard.GroupName,
+		Title:     resp.VCard.Title,
 		Email:     email,
-		Phone:     strings.TrimSpace(resp.VCard.MobilePhone),
-		PhotoKey:  strings.TrimSpace(resp.VCard.PhotoKey),
+		Phone:     resp.VCard.MobilePhone,
+		PhotoKey:  resp.VCard.PhotoKey,
 	}
 	if resp.VCard.Photo != nil {
 		bv := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(resp.VCard.Photo.BinVal), "\r", ""), "\n", "")

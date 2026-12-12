@@ -332,9 +332,9 @@ func (a *App) SaveMyProfile(req ProfileUpdateRequest) (SendResult, error) {
 		return SendResult{OK: false, Detail: "Not signed in"}, fmt.Errorf("not signed in")
 	}
 
-	title := strings.TrimSpace(req.Title)
-	email := strings.TrimSpace(req.Email)
-	phone := strings.TrimSpace(req.Phone)
+	title := req.Title
+	email := req.Email
+	phone := req.Phone
 
 	var photoJPEG []byte
 	var avatarDataURL string

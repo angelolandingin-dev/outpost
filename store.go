@@ -64,6 +64,7 @@ type Chatroom struct {
 	IsRemoteServer bool             `json:"isRemoteServer"`
 	RemoteServerID int64            `json:"remoteServerId"`
 	IsActive       bool             `json:"isActive"`
+	DraftMessage   string           `json:"draftMessage"`
 	Members    []ChatroomMember `json:"members"`
 }
 
@@ -500,6 +501,60 @@ func updateOMDBUserPersonalMessage(profileDir string, serverUserID int64, pmsg s
 	}
 	defer db.Close()
 	_, _ = db.Exec(`UPDATE om_user_master SET personal_message = ? WHERE server_user_id = ?`, pmsg, serverUserID)
+}
+
+func updateOMDBUserDraft(profileDir string, serverUserID int64, text string) {
+	if serverUserID <= 0 || strings.TrimSpace(profileDir) == "" {
+		return
+	}
+	dbPath := filepath.Join(profileDir, "OM.db3")
+	if _, err := os.Stat(dbPath); err != nil {
+		return
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=2000")
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	_, _ = db.Exec(`UPDATE om_user_master SET draft_message = ? WHERE server_user_id = ?`, text, serverUserID)
+}
+
+func updateOMDBRoomDraft(profileDir, roomKey, text string) {
+	key := strings.TrimSpace(roomKey)
+	if key == "" || strings.TrimSpace(profileDir) == "" {
+		return
+	}
+	dbPath := filepath.Join(profileDir, "OM.db3")
+	if _, err := os.Stat(dbPath); err != nil {
+		return
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=2000")
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	_, _ = db.Exec(`UPDATE om_chatroom SET draft_message = ? WHERE chatroom_key = ? OR chatroom_new_key = ?`, text, key, key)
+}
+
+func updateOMDBChatRoomNotification(profileDir, roomKey string, notify bool) {
+	key := strings.TrimSpace(roomKey)
+	if key == "" || strings.TrimSpace(profileDir) == "" {
+		return
+	}
+	dbPath := filepath.Join(profileDir, "OM.db3")
+	if _, err := os.Stat(dbPath); err != nil {
+		return
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=2000")
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	v := "0"
+	if notify {
+		v = "1"
+	}
+	_, _ = db.Exec(`UPDATE om_chatroom SET chatroom_notification = ? WHERE chatroom_key = ? OR chatroom_new_key = ?`, v, key, key)
 }
 
 func upsertOMDBSetting(profileDir, typ, val string) {
@@ -1113,7 +1168,8 @@ func loadMetadataSnapshot(profileDir string) (*MetadataCache, error) {
 				CAST(COALESCE(chatroom_notification, '1') AS TEXT),
 				CAST(COALESCE(updated_date, '') AS TEXT),
 				CAST(COALESCE(is_remote_server, '0') AS TEXT),
-				CAST(COALESCE(remote_server_id, '0') AS TEXT)
+				CAST(COALESCE(remote_server_id, '0') AS TEXT),
+				CAST(COALESCE(draft_message, '') AS TEXT)
 			FROM om_chatroom
 		`)
 		if err != nil {
@@ -1133,7 +1189,8 @@ func loadMetadataSnapshot(profileDir string) (*MetadataCache, error) {
 					'1' AS chatroom_notification,
 					'' AS updated_date,
 					'0' AS is_remote_server,
-					'0' AS remote_server_id
+					'0' AS remote_server_id,
+					'' AS draft_message
 				FROM om_chatroom
 			`)
 		}
@@ -1153,7 +1210,8 @@ func loadMetadataSnapshot(profileDir string) (*MetadataCache, error) {
 					'1' AS chatroom_notification,
 					'' AS updated_date,
 					'0' AS is_remote_server,
-					'0' AS remote_server_id
+					'0' AS remote_server_id,
+					'' AS draft_message
 				FROM om_chatroom
 			`)
 		}
@@ -1161,10 +1219,11 @@ func loadMetadataSnapshot(profileDir string) (*MetadataCache, error) {
 			defer roomRows.Close()
 			for roomRows.Next() {
 				var r Chatroom
-				var oldName, newName, adminOnly, isAct, leaveRoom, notif, updDate, isRemote, remoteIDStr string
+				var oldName, newName, adminOnly, isAct, leaveRoom, notif, updDate, isRemote, remoteIDStr, draftMsg string
 				if sErr := roomRows.Scan(
-					&r.ChatroomID, &r.Key, &r.NewKey, &oldName, &newName, &r.PinMessage, &adminOnly, &isAct, &r.PhotoKey, &leaveRoom, &notif, &updDate, &isRemote, &remoteIDStr,
+					&r.ChatroomID, &r.Key, &r.NewKey, &oldName, &newName, &r.PinMessage, &adminOnly, &isAct, &r.PhotoKey, &leaveRoom, &notif, &updDate, &isRemote, &remoteIDStr, &draftMsg,
 				); sErr == nil {
+					r.DraftMessage = draftMsg
 					r.PhotoKey = strings.TrimSpace(r.PhotoKey)
 					r.AvatarURL = loadRoomAvatarDataURL(profileDir, r.PhotoKey)
 					r.Name = strings.TrimSpace(newName)

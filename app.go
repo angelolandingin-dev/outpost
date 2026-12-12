@@ -88,6 +88,7 @@ type App struct {
 	livePresenceByUID  map[int64]XMPPPresenceEvent
 	livePresenceByBare map[string]XMPPPresenceEvent
 	outboxMu           sync.Mutex
+	lastSeenByMsg      map[string][]string
 }
 
 type QueuedMessage struct {
@@ -824,6 +825,8 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	OnRoomListSync:     a.handleRoomListSync,
 	OnRoomConfig:       a.handleRoomConfig,
 	OnReadSync:         a.handleXMPPReadSync,
+		OnRoomNotify:       a.handleXMPPRoomNotify,
+		OnRoomLastSeen:     a.handleXMPPRoomLastSeen,
 		OnDisconnected:     a.handleXMPPDisconnect,
 	})
 	if err != nil {
@@ -1625,8 +1628,18 @@ func (a *App) AcknowledgeMessage(req AckRequest) (SendResult, error) {
 	if tbl == "" {
 		tbl = "M" + time.Now().Format("200601")
 	}
+	// Official two-step flow: <acknowledge/> asks the other side to confirm,
+	// then <acknowledged/> with sack='1' sends the confirmation back.
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "send" {
+		mode = "request"
+	}
+	rsid := a.roomRSID(toJID)
 	if err := a.withXMPPRetry(10*time.Second, func(client *XMPPClient) error {
-		return client.SendAck(toJID, req.MessageID, tbl, req.IsRoom, a.roomRSID(toJID))
+		if mode == "request" {
+			return client.SendAckRequest(toJID, req.MessageID, tbl, req.IsRoom, rsid)
+		}
+		return client.SendAck(toJID, req.MessageID, tbl, req.IsRoom, rsid, true)
 	}); err != nil {
 		return SendResult{OK: false, Detail: err.Error()}, err
 	}
@@ -1643,19 +1656,31 @@ func (a *App) AcknowledgeMessage(req AckRequest) (SendResult, error) {
 	var updatedUsers string
 	for i := len(a.messages) - 1; i >= 0; i-- {
 		if a.messages[i].MessageID == req.MessageID {
-			a.messages[i].IsAcknowledged = true
-			a.messages[i].AcknowledgedUsers = appendAckUser(a.messages[i].AcknowledgedUsers, actor, nowTS)
-			updatedUsers = a.messages[i].AcknowledgedUsers
-			profDir := a.profileDir
-			username := a.auth.Username
-			msgTbl := a.messages[i].Table
-			go updateOMLogAck(profDir, username, msgTbl, req.MessageID, updatedUsers)
+			if mode == "request" {
+				a.messages[i].IsAcknowledgement = true
+				a.messages[i].IsAcknowledged = false
+			} else {
+				a.messages[i].IsAcknowledged = true
+				a.messages[i].AcknowledgedUsers = appendAckUser(a.messages[i].AcknowledgedUsers, actor, nowTS)
+				updatedUsers = a.messages[i].AcknowledgedUsers
+				profDir := a.profileDir
+				username := a.auth.Username
+				msgTbl := a.messages[i].Table
+				go updateOMLogAck(profDir, username, msgTbl, req.MessageID, updatedUsers)
+			}
 			break
 		}
 	}
 	a.mu.Unlock()
 
 	if a.ctx != nil {
+		if mode == "request" {
+			runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
+				"messageId":       req.MessageID,
+				"acknowledgement": true,
+			})
+			return SendResult{OK: true, Detail: "Acknowledgement requested", Method: "xmpp"}, nil
+		}
 		runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
 			"messageId":         req.MessageID,
 			"actor":             actor,
@@ -1663,6 +1688,243 @@ func (a *App) AcknowledgeMessage(req AckRequest) (SendResult, error) {
 		})
 	}
 	return SendResult{OK: true, Detail: "Acknowledged", Method: "xmpp"}, nil
+}
+
+// SetDraft persists a composer draft into the shared OM.db3 tables the same
+// way the official client does (om_user_master.draft_message for DMs,
+// om_chatroom.draft_message for rooms), so drafts survive restarts and are
+// visible to the official client on the same profile.
+func (a *App) SetDraft(req DraftRequest) (SendResult, error) {
+	key := strings.TrimSpace(req.ConvoKey)
+	if key == "" {
+		return SendResult{OK: false, Detail: "Unknown conversation"}, fmt.Errorf("unknown conversation")
+	}
+	a.mu.Lock()
+	profDir := a.profileDir
+	if strings.HasPrefix(key, "room:") {
+		roomKey := bareJID(strings.TrimSpace(strings.TrimPrefix(key, "room:")))
+		for i := range a.meta.Chatrooms {
+			r := &a.meta.Chatrooms[i]
+			if strings.EqualFold(bareJID(r.Key), roomKey) || strings.EqualFold(bareJID(r.NewKey), roomKey) {
+				r.DraftMessage = req.Text
+				break
+			}
+		}
+		a.mu.Unlock()
+		go updateOMDBRoomDraft(profDir, roomKey, req.Text)
+		return SendResult{OK: true, Detail: "Draft saved", Method: "local"}, nil
+	}
+	if strings.HasPrefix(key, "dm:") {
+		peerLower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(key, "dm:")))
+		var uid int64
+		for _, c := range a.meta.Contacts {
+			if strings.ToLower(strings.TrimSpace(c.DisplayName)) == peerLower {
+				uid = c.ServerUserID
+				if uid == 0 {
+					uid = c.UserID
+				}
+				break
+			}
+		}
+		// keep the in-memory contact draft in sync
+		for i := range a.meta.Contacts {
+			if strings.ToLower(strings.TrimSpace(a.meta.Contacts[i].DisplayName)) == peerLower {
+				a.meta.Contacts[i].DraftMessage = req.Text
+				break
+			}
+		}
+		a.mu.Unlock()
+		if uid > 0 {
+			go updateOMDBUserDraft(profDir, uid, req.Text)
+		}
+		return SendResult{OK: true, Detail: "Draft saved", Method: "local"}, nil
+	}
+	a.mu.Unlock()
+	return SendResult{OK: false, Detail: "Unknown conversation"}, fmt.Errorf("unknown conversation")
+}
+
+// canonicalMutedKeyLocked returns the frontend convo key for a room, or "" if unknown.
+func (a *App) canonicalMutedKeyLocked(roomBare string) string {
+	if a.meta == nil {
+		return ""
+	}
+	b := bareJID(roomBare)
+	if canon, ok := a.meta.RoomCanonicalKey[b]; ok && canon != "" {
+		return "room:" + canon
+	}
+	for _, r := range a.meta.Chatrooms {
+		if strings.EqualFold(bareJID(r.Key), b) || strings.EqualFold(bareJID(r.NewKey), b) {
+			k := r.Key
+			if k == "" {
+				k = r.NewKey
+			}
+			return "room:" + k
+		}
+	}
+	return ""
+}
+
+func (a *App) setRoomMutedLocked(roomBare string, muted bool) {
+	key := a.canonicalMutedKeyLocked(roomBare)
+	if key == "" {
+		return
+	}
+	list := a.config.MutedConvos[:0]
+	found := false
+	for _, k := range a.config.MutedConvos {
+		if k == key {
+			found = true
+			if !muted {
+				continue
+			}
+		}
+		list = append(list, k)
+	}
+	if muted && !found {
+		list = append(list, key)
+	}
+	a.config.MutedConvos = list
+}
+
+// SetRoomNotify toggles a room's notification flag locally and on the wire
+// (cmd86). Official receiver keys the room by m.To.Bare and applies
+// Body=="1" (ChatRoom.cs:1098-1113).
+func (a *App) SetRoomNotify(req RoomNotifyRequest) (SendResult, error) {
+	roomBare := bareJID(strings.TrimSpace(req.RoomKey))
+	if roomBare == "" {
+		return SendResult{OK: false, Detail: "Unknown room"}, fmt.Errorf("unknown room")
+	}
+	notify := !req.Muted
+	if err := a.withXMPPRetry(10*time.Second, func(client *XMPPClient) error {
+		return client.SendRoomNotify(roomBare, notify)
+	}); err != nil {
+		return SendResult{OK: false, Detail: err.Error()}, err
+	}
+	a.mu.Lock()
+	profDir := a.profileDir
+	if a.meta != nil {
+		for i := range a.meta.Chatrooms {
+			r := &a.meta.Chatrooms[i]
+			if strings.EqualFold(bareJID(r.Key), roomBare) || strings.EqualFold(bareJID(r.NewKey), roomBare) {
+				r.Notification = notify
+				break
+			}
+		}
+	}
+	a.setRoomMutedLocked(roomBare, req.Muted)
+	var contactsCopy []Contact
+	var roomsCopy []Chatroom
+	if a.meta != nil {
+		contactsCopy = append([]Contact{}, a.meta.Contacts...)
+		roomsCopy = append([]Chatroom{}, a.meta.Chatrooms...)
+	}
+	cfgCopy := a.config
+	a.mu.Unlock()
+	go updateOMDBChatRoomNotification(profDir, roomBare, notify)
+	saveConfigFile(cfgCopy)
+	if a.ctx != nil && roomsCopy != nil {
+		runtime.EventsEmit(a.ctx, "om:directory", map[string]any{
+			"contacts": contactsCopy, "chatrooms": roomsCopy,
+		})
+	}
+	return SendResult{OK: true, Detail: "Room notification updated", Method: "xmpp"}, nil
+}
+
+// RequestRoomLastSeen asks the server who has seen a room message (cmd126).
+// The reply arrives via handleXMPPRoomLastSeen as om:lastseen.
+func (a *App) RequestRoomLastSeen(req RoomLastSeenRequest) (SendResult, error) {
+	roomBare := bareJID(strings.TrimSpace(req.ChatKey))
+	if roomBare == "" || strings.TrimSpace(req.MessageID) == "" {
+		return SendResult{OK: false, Detail: "Unknown room message"}, fmt.Errorf("unknown room message")
+	}
+	when := time.Now()
+	for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339} {
+		if t, err := time.ParseInLocation(layout, strings.TrimSpace(req.DateTime), time.Local); err == nil {
+			when = t
+			break
+		}
+		if t, err := time.Parse(layout, strings.TrimSpace(req.DateTime)); err == nil {
+			when = t
+			break
+		}
+	}
+	if err := a.withXMPPRetry(10*time.Second, func(client *XMPPClient) error {
+		return client.RequestLastSeenRoomUsers(req.MessageID, roomBare, when)
+	}); err != nil {
+		return SendResult{OK: false, Detail: err.Error()}, err
+	}
+	return SendResult{OK: true, Detail: "Last-seen requested", Method: "xmpp"}, nil
+}
+
+func (a *App) handleXMPPRoomNotify(roomBare string, notify bool) {
+	roomBare = bareJID(strings.TrimSpace(roomBare))
+	if roomBare == "" {
+		return
+	}
+	a.mu.Lock()
+	profDir := a.profileDir
+	found := false
+	if a.meta != nil {
+		for i := range a.meta.Chatrooms {
+			r := &a.meta.Chatrooms[i]
+			if strings.EqualFold(bareJID(r.Key), roomBare) || strings.EqualFold(bareJID(r.NewKey), roomBare) {
+				r.Notification = notify
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		a.mu.Unlock()
+		return
+	}
+	a.setRoomMutedLocked(roomBare, !notify)
+	var contactsCopy []Contact
+	var roomsCopy []Chatroom
+	if a.meta != nil {
+		contactsCopy = append([]Contact{}, a.meta.Contacts...)
+		roomsCopy = append([]Chatroom{}, a.meta.Chatrooms...)
+	}
+	cfgCopy := a.config
+	a.mu.Unlock()
+	go updateOMDBChatRoomNotification(profDir, roomBare, notify)
+	saveConfigFile(cfgCopy)
+	logFileRxLine("NOTIFYAPP room=%s notify=%v", roomBare, notify)
+	if a.ctx != nil && roomsCopy != nil {
+		runtime.EventsEmit(a.ctx, "om:directory", map[string]any{
+			"contacts": contactsCopy, "chatrooms": roomsCopy,
+		})
+	}
+}
+
+func (a *App) handleXMPPRoomLastSeen(roomBare, msgID string, userIDs []string) {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" || len(userIDs) == 0 {
+		return
+	}
+	a.mu.Lock()
+	if a.lastSeenByMsg == nil {
+		a.lastSeenByMsg = map[string][]string{}
+	}
+	names := make([]string, 0, len(userIDs))
+	for _, id := range userIDs {
+		name := id
+		if uid, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64); err == nil && a.meta != nil {
+			if c, ok := a.meta.UsersByServerID[uid]; ok && c.DisplayName != "" {
+				name = c.DisplayName
+			}
+		}
+		names = append(names, name)
+	}
+	a.lastSeenByMsg[msgID] = names
+	a.mu.Unlock()
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "om:lastseen", map[string]any{
+			"roomKey":   bareJID(roomBare),
+			"messageId": msgID,
+			"names":     names,
+		})
+	}
 }
 
 func (a *App) handleXMPPReplace(ev XMPPReplaceEvent) {
@@ -2557,8 +2819,8 @@ func (a *App) handleRoomConfig(ev XMPPRoomConfigEvent) {
 	var roomCopy Chatroom
 	if idx >= 0 {
 		r := &a.meta.Chatrooms[idx]
-		if strings.TrimSpace(ev.Name) != "" {
-			r.Name = strings.TrimSpace(ev.Name)
+		if ev.Name != "" {
+			r.Name = ev.Name
 		}
 		r.AllowLeave = ev.LeaveRoom
 		r.AdminOnly = ev.AdminOnly
@@ -2592,7 +2854,7 @@ func (a *App) handleRoomConfig(ev XMPPRoomConfigEvent) {
 		roomCopy = Chatroom{
 			Key:            roomBare,
 			NewKey:         roomBare,
-			Name:           strings.TrimSpace(ev.Name),
+			Name:           ev.Name,
 			AllowLeave:     ev.LeaveRoom,
 			AdminOnly:      ev.AdminOnly,
 			Notification:   ev.Notify == nil || *ev.Notify,
@@ -2732,6 +2994,7 @@ func (a *App) CreateGroupChat(req CreateGroupRequest) (CreateGroupResult, error)
 		memberIDStrs = append(memberIDStrs, uidStr)
 		uKey := fmt.Sprintf("%d@%s", uid, domain)
 		dName := uidStr
+		uStatus := ""
 		if a.meta != nil {
 			if c, ok := a.meta.UsersByServerID[uid]; ok {
 				if uk := bareJID(strings.TrimSpace(c.UserKey)); uk != "" {
@@ -2740,6 +3003,7 @@ func (a *App) CreateGroupChat(req CreateGroupRequest) (CreateGroupResult, error)
 				if c.DisplayName != "" {
 					dName = c.DisplayName
 				}
+				uStatus = c.Status
 			}
 		}
 		members = append(members, ChatroomMember{
@@ -2751,6 +3015,7 @@ func (a *App) CreateGroupChat(req CreateGroupRequest) (CreateGroupResult, error)
 		targets = append(targets, GroupInviteTarget{
 			JID:         uKey,
 			DisplayName: dName,
+			Status:      uStatus,
 		})
 		nameParts = append(nameParts, dName)
 	}
@@ -2868,6 +3133,7 @@ func (a *App) InviteToGroupChat(req InviteGroupRequest) (SendResult, error) {
 		idStrs = append(idStrs, uidStr)
 		uKey := fmt.Sprintf("%d@%s", uid, domain)
 		dName := uidStr
+		uStatus := ""
 		if a.meta != nil {
 			if c, ok := a.meta.UsersByServerID[uid]; ok {
 				if uk := bareJID(strings.TrimSpace(c.UserKey)); uk != "" {
@@ -2876,9 +3142,10 @@ func (a *App) InviteToGroupChat(req InviteGroupRequest) (SendResult, error) {
 				if c.DisplayName != "" {
 					dName = c.DisplayName
 				}
+				uStatus = c.Status
 			}
 		}
-		targets = append(targets, GroupInviteTarget{JID: uKey, DisplayName: dName})
+		targets = append(targets, GroupInviteTarget{JID: uKey, DisplayName: dName, Status: uStatus})
 		addedMembers = append(addedMembers, ChatroomMember{
 			ServerUserID: uid,
 			DisplayName:  dName,
