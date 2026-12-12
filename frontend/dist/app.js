@@ -3837,9 +3837,12 @@
       const fname = m.fileName || (m.filePath ? m.filePath.split(/[\\/]/).pop() : "Attachment");
       const imgSource = m.filePath || (isImagePath(fname) ? fname : "");
       if (state.config.showInlineImages && imgSource && isImagePath(imgSource)) {
+        const cachedImg = state.imageCache.get(imgSource);
+        const imgSrcAttr = cachedImg ? ` src="${esc(cachedImg)}"` : "";
+        const imgDimAttr = Number(m.imgWidth) > 0 && Number(m.imgHeight) > 0 ? ` width="${m.imgWidth}" height="${m.imgHeight}"` : "";
         fileHtml += `
           <div class="img-preview-wrap" data-lightbox-path="${esc(imgSource)}" data-lightbox-name="${esc(fname)}" title="Click to enlarge">
-            <img class="img-preview" data-img-path="${esc(imgSource)}" alt="${esc(fname)}" />
+            <img class="img-preview" data-img-path="${esc(imgSource)}" alt="${esc(fname)}"${imgSrcAttr}${imgDimAttr} />
           </div>`;
       }
       const fStatus = getFileTransferStatus(m);
