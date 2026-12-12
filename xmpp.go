@@ -291,6 +291,16 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
+// xmlTextEscape mirrors the official packet writer for text nodes: XmlTextWriter.WriteString
+// escapes only &, < and >; quotes stay literal. Go's xml.EscapeText also escapes quotes
+// (&#34;/&#39;), which corrupts JSON bodies (pin payloads) if anything downstream
+// extracts body text without full XML entity decoding.
+var xmlTextReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func xmlTextEscape(s string) string {
+	return xmlTextReplacer.Replace(s)
+}
+
 func generateMessageID() string {
 	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	buf := make([]byte, 6)
@@ -2640,8 +2650,9 @@ func (c *XMPPClient) SendPinMessage(toJID string, isRoom bool, payloadJSON strin
 	}
 	stanza := fmt.Sprintf(
 		`<message id='%s' to='%s'%s type='custom' mt='5' cmd='%s'%s%s><body>%s</body></message>`,
-		xmlEscape(id), xmlEscape(target), fromAttr, cmd, roomAttr, remoteExtra, xmlEscape(payloadJSON),
+		xmlEscape(id), xmlEscape(target), fromAttr, cmd, roomAttr, remoteExtra, xmlTextEscape(payloadJSON),
 	)
+	logFileRxLine("PINTX cmd=%s to=%s body=%s", cmd, target, payloadJSON)
 	return c.sendRaw(stanza)
 }
 
