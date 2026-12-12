@@ -4741,7 +4741,12 @@ func (a *App) deferOutgoingInsert(profDir, username string, msg Message) {
 	}
 	a.mu.RUnlock()
 	if omLogMessageExists(profDir, username, latest.Table, latest.MessageID) {
-		logFileRxLine("DEFERINS-SKIP id=%s table=%s room=%v", latest.MessageID, latest.Table, latest.IsChatroom)
+		if latest.FilePath != "" {
+			updateOMLogFilePath(profDir, username, latest.Table, latest.MessageID, latest.FilePath)
+			logFileRxLine("DEFERINS-PATCH id=%s table=%s room=%v path=%s", latest.MessageID, latest.Table, latest.IsChatroom, latest.FilePath)
+		} else {
+			logFileRxLine("DEFERINS-SKIP id=%s table=%s room=%v", latest.MessageID, latest.Table, latest.IsChatroom)
+		}
 		return
 	}
 	logFileRxLine("DEFERINS id=%s table=%s room=%v", latest.MessageID, latest.Table, latest.IsChatroom)
@@ -4818,10 +4823,56 @@ func formatByteSize(n int64) string {
 	}
 }
 
+// placeOutgoingFileCopy puts a durable copy of an outgoing file in the
+// shared Received Files month folder and returns its path. Official's
+// self-echo bubble for our sends resolves previews only from its in-memory
+// offline-file table, so on reload both clients need file_path in the
+// shared DB row to point at a real file.
+func (a *App) placeOutgoingFileCopy(profDir, filePath string) string {
+	src := filepath.Clean(strings.TrimSpace(filePath))
+	if src == "" || src == "." {
+		return filePath
+	}
+	if info, err := os.Stat(src); err != nil || info.IsDir() {
+		return filePath
+	}
+	dir := filepath.Join(resolveSharedFilesDir(profDir, "Received Files", "Outpost"), time.Now().Format("200601"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return filePath
+	}
+	dest := filepath.Join(dir, filepath.Base(src))
+	if strings.EqualFold(dest, src) {
+		return src
+	}
+	if info, err := os.Stat(dest); err == nil && !info.IsDir() {
+		if srcInfo, err := os.Stat(src); err == nil && srcInfo.Size() == info.Size() {
+			return dest
+		}
+	}
+	tmp := dest + ".part"
+	if err := copyFileShared(src, tmp); err != nil {
+		logFileRxLine("FILEPREPLACE fail src=%s dst=%s err=%v", src, dest, err)
+		return filePath
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		logFileRxLine("FILEPREPLACE fail src=%s dst=%s err=%v", src, dest, err)
+		return filePath
+	}
+	logFileRxLine("FILEPREPLACE src=%s dst=%s", src, dest)
+	return dest
+}
+
 func (a *App) recordOutgoingFile(toJID, targetName, filePath string, size int64, msgID string, isRoom bool, selfName string, fileMode string, caption string, needAck bool) {
 	now := time.Now()
 	failed := strings.EqualFold(strings.TrimSpace(fileMode), "failed")
 	imgW, imgH := decodeImageDims(filePath)
+	if !failed {
+		a.mu.RLock()
+		profDir0 := a.profileDir
+		a.mu.RUnlock()
+		filePath = a.placeOutgoingFileCopy(profDir0, filePath)
+	}
 	msg := Message{
 		Table:             "M" + now.Format("200601"),
 		LogID:             nextLiveLogID(),

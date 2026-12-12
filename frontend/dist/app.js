@@ -3874,7 +3874,7 @@
             <div class="md-file-body md-body">Loading preview…</div>
           </div>`;
       }
-      const fileDesc = String(m.fileDescription || "").trim();
+      const fileDesc = String(m.fileDescription || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim();
       if (fileDesc && fileDesc !== displayText.trim()) {
         fileHtml += `<div class="msg-text md-body file-caption">${formatBody(fileDesc)}</div>`;
       }
@@ -3953,7 +3953,7 @@
                 : ""}
               ${!displayText && !(m.fileDescription && m.fileDescription.trim()) && m.filePath
                 ? `<button class="mini-action" data-copy-file="${esc(m.filePath)}" data-copy-fallback="${esc(m.fileName || "")}" title="Copy file">${ICONS.copy}</button>`
-                : `<button class="mini-action" data-copy="${esc(displayText || m.fileDescription || text || m.fileName)}" title="Copy text">${ICONS.copy}</button>`}
+                : `<button class="mini-action" data-copy="${esc(displayText || (m.fileDescription || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">") || text || m.fileName)}" title="Copy text">${ICONS.copy}</button>`}
             </div>`}
           </div>
           ${isDeleted ? "" : reactionsHtml}
@@ -5122,7 +5122,7 @@
     const sender = m.isOutgoing ? (state.status.selfName || state.auth.displayName || "You") : (m.from || m.peerName || "Sender");
     const body = cleanBody(m);
     const previewText = (m.isFile || m.filePath)
-      ? `📎 ${m.fileName || "Attachment"}${m.fileDescription ? ` — ${m.fileDescription}` : ""}`
+      ? `📎 ${m.fileName || "Attachment"}${m.fileDescription ? ` — ${m.fileDescription.replace(/&lt;/g, "<").replace(/&gt;/g, ">")}` : ""}`
       : (body || "Message");
     $("forwardPreview").innerHTML = `<strong>${esc(sender)}</strong><span>${esc(previewText.slice(0, 220))}</span>`;
     $("forwardSearchInput").value = "";

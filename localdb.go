@@ -639,6 +639,29 @@ func updateOMLogReaction(profileDir, username, table, msgID, reactedUsers string
 	_, _ = db.Exec(fmt.Sprintf(`UPDATE "%s" SET "reacted_users" = ? WHERE message_id = ?`, tbl), reactedUsers, msgID)
 }
 
+// updateOMLogFilePath patches the file_path column of an existing row.
+// When official saves its self-echo copy of an Outpost-sent file it writes
+// file_path NULL, which breaks image previews on reload in both clients.
+func updateOMLogFilePath(profileDir, username, table, msgID, filePath string) {
+	msgID = strings.TrimSpace(msgID)
+	filePath = strings.TrimSpace(filePath)
+	if msgID == "" || filePath == "" {
+		return
+	}
+	omLogWriteMu.Lock()
+	defer omLogWriteMu.Unlock()
+
+	db, avail, tbl, err := openOMLogWritable(profileDir, username, table)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	if !avail["message_id"] || !avail["file_path"] {
+		return
+	}
+	_, _ = db.Exec(fmt.Sprintf(`UPDATE "%s" SET "file_path" = ? WHERE message_id = ? AND (file_path IS NULL OR file_path = '')`, tbl), filePath, msgID)
+}
+
 func omLogReactedUsers(profileDir, username, table, msgID string) string {
 	msgID = strings.TrimSpace(msgID)
 	if msgID == "" {
