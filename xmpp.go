@@ -646,6 +646,7 @@ func (c *XMPPClient) handshake(user, password string) error {
 	if c.myJID == "" {
 		c.myJID = user + "@a/om"
 	}
+	logFileRxLine("BIND jid=%s session=%s", c.myJID, c.sessionID)
 
 	// Session IQ: Output Messenger awaits the session result before roster/presence.
 	if err := c.sendRaw(`<iq type='set' id='sess_1'><session xmlns='urn:ietf:params:xml:ns:xmpp-session'/></iq>`); err != nil {
@@ -1426,6 +1427,40 @@ func (c *XMPPClient) handleIQ(iq rawIQ) {
 		}
 		if encSize <= 0 && iq.SI.File != nil {
 			encSize = iq.SI.File.EncFileSize
+		}
+		// Self-echo suppression (official Actions.cs:3373-3377 DM / 3294-3298 room):
+		// offers originating from our own account in another session (Outpost sending
+		// while official Output is also open, or vice versa) must not be downloaded
+		// again — the streamer has a single push, so racing the other session is what
+		// made the loser hang/time out. The originating session already accepted.
+		{
+			isDownloadFile := false
+			for _, a := range iq.Attrs {
+				if a.Name.Local == "downloadfile" {
+					isDownloadFile = a.Value == "1" || strings.EqualFold(a.Value, "true")
+					break
+				}
+			}
+			if !isDownloadFile && !isDownloadProfile && !isDownloadRoomProfile {
+				ownBare := bareJID(c.myJID)
+				selfEcho := false
+				if isRoom {
+					res := ""
+					if idx := strings.IndexByte(iq.From, '/'); idx != -1 {
+						res = iq.From[idx+1:]
+					}
+					if c.selfName != "" && res == c.selfName {
+						selfEcho = true
+					}
+				} else if ownBare != "" && strings.EqualFold(bareJID(iq.From), ownBare) && !strings.EqualFold(bareJID(iq.To), ownBare) {
+					selfEcho = true
+				}
+				if selfEcho {
+					c.incomingMu.Unlock()
+					logFileRxLine("SI SELF-ECHO skip id=%s from=%s to=%s room=%v sid=%s", iq.ID, iq.From, iq.To, isRoom, sid)
+					return
+				}
+			}
 		}
 		c.incomingFiles[sid] = pendingIncomingFile{
 			SID:               sid,
@@ -3359,6 +3394,40 @@ func (c *XMPPClient) receiveBytestreamFile(iq rawIQ) {
 	}
 	logFileRxLine("BS HIT sid=%s hash=%s room=%v offline=%v size=%d socksDstPending=%s", sid, pending.Hash, pending.IsRoom, pending.IsOffline, pending.Size, pending.Hash)
 
+	// Dual-session race: when official Output and Outpost are open on the same
+	// account, both receive the same SI/BS offer but the streamer hands the single
+	// push to whichever connects first. Poll the shared Received Files folder for
+	// the complete file (written by the winning session) for up to 3s; if found,
+	// feed it through the normal copy path via a pipe instead of dialling the
+	// streamer and stalling until the 5-minute deadline.
+	var existingPath string
+	if !pending.IsDownloadProfile && !pending.IsDownloadRoomProfile && pending.Size > 0 && strings.TrimSpace(pending.EncKey) == "" && pending.FileName != "" {
+		dlRootEarly := resolveSharedFilesDir(c.profileDir, "Received Files", "Outpost")
+		deadline := time.Now().Add(3 * time.Second)
+		for existingPath == "" {
+			cands := []string{
+				filepath.Join(dlRootEarly, time.Now().Format("200601"), pending.FileName),
+				filepath.Join(dlRootEarly, pending.FileName),
+			}
+			if gl, err := filepath.Glob(filepath.Join(dlRootEarly, "*", pending.FileName)); err == nil {
+				cands = append(cands, gl...)
+			}
+			for _, cand := range cands {
+				if st, err := os.Stat(cand); err == nil && st.Size() == pending.Size {
+					existingPath = cand
+					break
+				}
+			}
+			if existingPath != "" || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if existingPath != "" {
+			logFileRxLine("BS SKIP-EXISTS sid=%s path=%s", sid, existingPath)
+		}
+	}
+
 	// Order streamhosts:
 	// 1. Server relay (non-SSL 14127 first, then OM SSLFileRouter 14122) — avoids 20s stalls on unreachable peer LAN IPs
 	// 2. Peer direct streamhosts (fast 2s timeout, no c.host fallback on peer P2P ports)
@@ -3452,7 +3521,26 @@ func (c *XMPPClient) receiveBytestreamFile(iq rawIQ) {
 
 	var sock net.Conn
 	var usedJID string
+	if existingPath != "" {
+		// Feed the already-downloaded shared file through the normal copy path.
+		ef, err := os.Open(existingPath)
+		if err == nil {
+			pipeClient, pipeServer := net.Pipe()
+			go func() {
+				_, _ = io.Copy(pipeServer, ef)
+				_ = ef.Close()
+				_ = pipeServer.Close()
+			}()
+			sock = pipeClient
+			usedJID = "shared-received-files"
+		} else {
+			logFileRxLine("BS SKIP-EXISTS open failed path=%s err=%v (falling back to streamer)", existingPath, err)
+		}
+	}
 	for _, sh := range orderedHosts {
+		if sock != nil {
+			break
+		}
 		relay := isRelayHost(sh)
 		useOMSSL := isOMSSLHost(sh)
 		host := strings.TrimSpace(sh.Host)
