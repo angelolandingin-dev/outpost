@@ -2803,6 +2803,30 @@ func (c *XMPPClient) SendAck(toJID, origMsgID, tableName string, isRoom bool, rs
 	return c.sendRaw(stanza)
 }
 
+func (c *XMPPClient) SendAckRequest(toJID, origMsgID, tableName string, isRoom bool, rsid int64) error {
+	msgType := "chat"
+	extra := ""
+	target := toJID
+	if isRoom {
+		msgType = "groupchat"
+		extra = ` chatroom='1'`
+		if !strings.Contains(target, "/") && strings.Contains(target, "@conference.") {
+			target += "/" + c.roomOccupantNick()
+		}
+	}
+	if isRoom && rsid > 0 {
+		extra += fmt.Sprintf(` remoteserver='1' rsid='%d'`, rsid)
+	}
+	if tableName != "" {
+		extra += fmt.Sprintf(` mtable='%s'`, xmlEscape(tableName))
+	}
+	stanza := fmt.Sprintf(
+		`<message to='%s' from='%s' type='%s'%s><x xmlns='jabber:x:event'><acknowledge/><id>%s</id></x></message>`,
+		xmlEscape(target), xmlEscape(c.myJID), msgType, extra, xmlEscape(origMsgID),
+	)
+	return c.sendRaw(stanza)
+}
+
 func (c *XMPPClient) SendReadReceipt(toJID, origMsgID, tableName string, isRoom bool) error {
 	if toJID == "" || origMsgID == "" {
 		return nil

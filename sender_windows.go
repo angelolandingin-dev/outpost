@@ -28,6 +28,7 @@ type AckRequest struct {
 	MessageID string `json:"messageId"`
 	Table     string `json:"table"`
 	IsRoom    bool   `json:"isRoom"`
+	Mode      string `json:"mode"`
 }
 
 type DeleteRequest struct {

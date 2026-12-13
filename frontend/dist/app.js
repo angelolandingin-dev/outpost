@@ -4482,14 +4482,16 @@
     if (!m || !m.messageId) return;
     const cur = getActiveConversationObj();
     const chatKey = m.chatKey || (cur && cur.chatKey) || "";
+    const mode = m.isOutgoing ? "request" : "send";
     try {
       await api().AcknowledgeMessage({
         chatKey,
         messageId: m.messageId,
         table: m.table || "",
         isRoom: Boolean(m.isChatroom),
+        mode,
       });
-      showToast("Acknowledged", "success", 1400);
+      showToast(mode === "request" ? "Acknowledgement requested" : "Acknowledged", "success", 1400);
     } catch (err) {
       showToast(String(err).replace(/^Error:\s*/i, ""), "error", 3200);
     }
@@ -7647,6 +7649,7 @@
         const items = [
           ...(m.messageId ? [{ label: "Add Custom Emote…", action: () => openEmojiPanel("react", msgEl, key) }] : []),
           ...(!m.isOutgoing && !m.isAcknowledged && m.messageId ? [{ label: "Acknowledge Message", action: () => acknowledgeMessageByKey(key) }] : []),
+          ...(m.isOutgoing && !m.isAcknowledged && !m.isAcknowledgement && !m.isFile && m.messageId ? [{ label: "Request Acknowledgement", action: () => acknowledgeMessageByKey(key) }] : []),
           { label: "Quote Reply", action: () => setReplyTarget(m) },
           { label: "Forward Message…", action: () => openForwardModal(m) },
           ...(m.messageId

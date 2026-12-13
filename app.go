@@ -1656,6 +1656,34 @@ func (a *App) AcknowledgeMessage(req AckRequest) (SendResult, error) {
 	if tbl == "" {
 		tbl = "M" + time.Now().Format("200601")
 	}
+	if req.Mode == "request" {
+		if err := a.withXMPPRetry(10*time.Second, func(client *XMPPClient) error {
+			return client.SendAckRequest(toJID, req.MessageID, tbl, req.IsRoom, a.roomRSID(toJID))
+		}); err != nil {
+			return SendResult{OK: false, Detail: err.Error()}, err
+		}
+		a.mu.Lock()
+		for i := len(a.messages) - 1; i >= 0; i-- {
+			if a.messages[i].MessageID == req.MessageID {
+				if !a.messages[i].IsAcknowledged {
+					a.messages[i].IsAcknowledgement = true
+					profDir := a.profileDir
+					username := a.auth.Username
+					msgTbl := a.messages[i].Table
+					go updateOMLogAckRequest(profDir, username, msgTbl, req.MessageID)
+				}
+				break
+			}
+		}
+		a.mu.Unlock()
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
+				"messageId":     req.MessageID,
+				"acknowledgement": true,
+			})
+		}
+		return SendResult{OK: true, Detail: "Acknowledgement requested", Method: "xmpp"}, nil
+	}
 	if err := a.withXMPPRetry(10*time.Second, func(client *XMPPClient) error {
 		return client.SendAck(toJID, req.MessageID, tbl, req.IsRoom, a.roomRSID(toJID))
 	}); err != nil {
