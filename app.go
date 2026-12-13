@@ -809,6 +809,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		OnMessage:          a.handleXMPPMessage,
 		OnReaction:         a.handleXMPPReaction,
 		OnAck:              a.handleXMPPAck,
+		OnAckRequest:       a.handleXMPPAckRequest,
 		OnReplace:          a.handleXMPPReplace,
 		OnPinMessage:       a.handleXMPPPinMessage,
 		OnStarMessage:      a.handleXMPPStarMessage,
@@ -1609,6 +1610,36 @@ func (a *App) handleXMPPAck(ev XMPPAckEvent) {
 			"messageId":         ev.MessageID,
 			"actor":             actor,
 			"acknowledgedUsers": updatedUsers,
+		})
+	}
+}
+
+func (a *App) handleXMPPAckRequest(ev XMPPAckEvent) {
+	if strings.TrimSpace(ev.MessageID) == "" {
+		return
+	}
+	logFileRxLine("ACKREQ from=%s room=%v id=%s", ev.FromJID, ev.IsRoom, ev.MessageID)
+	a.mu.Lock()
+	changed := false
+	for i := len(a.messages) - 1; i >= 0; i-- {
+		if a.messages[i].MessageID == ev.MessageID {
+			if !a.messages[i].IsAcknowledged && !a.messages[i].IsAcknowledgement {
+				a.messages[i].IsAcknowledgement = true
+				changed = true
+				profDir := a.profileDir
+				username := a.auth.Username
+				tbl := a.messages[i].Table
+				go updateOMLogAckRequest(profDir, username, tbl, ev.MessageID)
+			}
+			break
+		}
+	}
+	a.mu.Unlock()
+
+	if changed && a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
+			"messageId":     ev.MessageID,
+			"acknowledgement": true,
 		})
 	}
 }

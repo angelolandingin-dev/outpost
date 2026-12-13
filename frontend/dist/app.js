@@ -8466,7 +8466,11 @@
       if (!ev || !ev.messageId) return;
       const msg = state.messages.find((m) => m.messageId === ev.messageId);
       if (!msg) return;
-      msg.isAcknowledged = true;
+      if (ev.acknowledgement) {
+        msg.isAcknowledgement = true;
+      } else {
+        msg.isAcknowledged = true;
+      }
       if (ev.acknowledgedUsers) msg.acknowledgedUsers = ev.acknowledgedUsers;
       if (state.activeConvo && messageConvoKey(msg) === state.activeConvo) {
         renderTimeline(false);

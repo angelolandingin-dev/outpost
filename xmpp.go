@@ -182,6 +182,7 @@ type XMPPCallbacks struct {
 	OnMessage          func(msg Message)
 	OnReaction         func(ev XMPPReactionEvent)
 	OnAck              func(ev XMPPAckEvent)
+	OnAckRequest       func(ev XMPPAckEvent)
 	OnReplace          func(ev XMPPReplaceEvent)
 	OnPinMessage       func(ev XMPPPinEvent)
 	OnStarMessage      func(ev XMPPStarEvent)
@@ -1080,6 +1081,7 @@ type rawMessage struct {
 	Mode           string             `xml:"mode,attr"`
 	SessionID      string             `xml:"sessionid,attr"`
 	VM             string             `xml:"vm,attr"`
+	Ack            string             `xml:"ack,attr"`
 	RMType         string             `xml:"rmtype,attr"`
 	Matched        string             `xml:"matched,attr"`
 	LastSyncID     string             `xml:"lastsyncid,attr"`
@@ -1975,6 +1977,17 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 	for _, xe := range rm.XList {
 		if xe.Acknowledge != nil {
 			hasAckReq = true
+			if xe.ID != "" && c.cb.OnAckRequest != nil {
+				c.cb.OnAckRequest(XMPPAckEvent{
+					FromJID:   rm.From,
+					ChatKey:   bareFrom,
+					MessageID: xe.ID,
+					IsRoom:    isRoom,
+				})
+			}
+			if rm.Body == "" && xe.ID != "" {
+				return
+			}
 		}
 		if xe.Reacted != nil && xe.ID != "" {
 			if c.cb.OnReaction != nil {
@@ -2234,7 +2247,7 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		Subject:           rm.Subject,
 		Priority:          rm.Priority,
 		IsBuzz:            rm.Buzz == "1" || strings.EqualFold(strings.TrimSpace(body), "BUZZ!"),
-		IsAcknowledgement: hasAckReq,
+		IsAcknowledgement: hasAckReq || rm.Ack != "",
 		IsServerDelivered: isOutgoing,
 		RemoteServerID:    rsidVal,
 		VotedUsers:        strings.TrimSpace(rm.VM),
