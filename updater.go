@@ -124,6 +124,29 @@ func isNewerVersion(latest, current string) bool {
 	return comparePrerelease(lPre, cPre) > 0
 }
 
+// shouldOfferRelease decides whether latest should be presented as an update.
+// Normally only a strictly newer version qualifies. Exception: when the user
+// has prereleases disabled but is currently running a prerelease build, the
+// latest stable release is offered even if its version core is lower (for
+// example after a beta line was deleted or abandoned). That is the escape
+// hatch back to the stable channel; without it a deleted beta line traps
+// the client because no stable version is ever "newer" than it.
+func shouldOfferRelease(latest, current string, includePrereleases bool, latestIsPrerelease bool) bool {
+	if isNewerVersion(latest, current) {
+		return true
+	}
+	if includePrereleases || latestIsPrerelease {
+		return false
+	}
+	_, curPre := splitSemver(current)
+	if curPre == "" {
+		return false
+	}
+	latest = strings.TrimSpace(strings.TrimPrefix(latest, "v"))
+	current = strings.TrimSpace(strings.TrimPrefix(current, "v"))
+	return latest != "" && !strings.EqualFold(latest, current)
+}
+
 type releaseCacheEntry struct {
 	etag string
 	info UpdateInfo
@@ -134,7 +157,7 @@ var (
 	releaseCache  = map[bool]releaseCacheEntry{}
 )
 
-func fetchLatestReleaseViaRedirect(info UpdateInfo) (UpdateInfo, bool) {
+func fetchLatestReleaseViaRedirect(info UpdateInfo, includePrereleases bool) (UpdateInfo, bool) {
 	webURL := fmt.Sprintf("https://github.com/%s/%s/releases/latest", RepoOwner, RepoName)
 	req, err := http.NewRequest(http.MethodHead, webURL, nil)
 	if err != nil {
@@ -173,9 +196,12 @@ func fetchLatestReleaseViaRedirect(info UpdateInfo) (UpdateInfo, bool) {
 	info.ReleaseURL = fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", RepoOwner, RepoName, tag)
 	info.DownloadURL = fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/Outpost-windows-amd64.exe", RepoOwner, RepoName, tag)
 	info.AssetName = "Outpost-windows-amd64.exe"
-	info.HasUpdate = isNewerVersion(ver, info.CurrentVersion)
+	// The redirect target is always the latest stable release.
+	info.HasUpdate = shouldOfferRelease(ver, info.CurrentVersion, includePrereleases, false)
 	info.Error = ""
-	if info.HasUpdate {
+	if info.HasUpdate && !isNewerVersion(ver, info.CurrentVersion) {
+		info.ReleaseNotes = fmt.Sprintf("You are running prerelease **v%s**. Switching to the stable channel: Outpost **%s** is the latest stable release. Click **Download & Restart** to switch, or **View on GitHub** for full release notes.", info.CurrentVersion, tag)
+	} else if info.HasUpdate {
 		info.ReleaseNotes = fmt.Sprintf("Outpost **%s** is available. Click **Download & Restart** to update, or **View on GitHub** for full release notes.", tag)
 	} else {
 		info.ReleaseNotes = fmt.Sprintf("You are running the latest release (**%s**).", tag)
@@ -183,13 +209,16 @@ func fetchLatestReleaseViaRedirect(info UpdateInfo) (UpdateInfo, bool) {
 	return info, true
 }
 
-func populateUpdateInfoFromRelease(info UpdateInfo, rel githubRelease) UpdateInfo {
+func populateUpdateInfoFromRelease(info UpdateInfo, rel githubRelease, includePrereleases bool) UpdateInfo {
 	info.LatestVersion = strings.TrimPrefix(rel.TagName, "v")
 	info.IsPrerelease = rel.Prerelease || strings.Contains(info.LatestVersion, "-")
 	info.ReleaseURL = rel.HTMLURL
 	info.ReleaseNotes = rel.Body
 	info.PublishedAt = rel.PublishedAt
-	info.HasUpdate = isNewerVersion(info.LatestVersion, info.CurrentVersion)
+	info.HasUpdate = shouldOfferRelease(info.LatestVersion, info.CurrentVersion, includePrereleases, info.IsPrerelease)
+	if info.HasUpdate && !isNewerVersion(info.LatestVersion, info.CurrentVersion) {
+		info.ReleaseNotes = fmt.Sprintf("You are running prerelease **v%s** and prereleases are disabled. The latest stable release is **v%s**.\n\n%s", info.CurrentVersion, info.LatestVersion, info.ReleaseNotes)
+	}
 
 	for _, asset := range rel.Assets {
 		lower := strings.ToLower(asset.Name)
@@ -239,7 +268,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		if fallback, ok := fetchLatestReleaseViaRedirect(info); ok {
+		if fallback, ok := fetchLatestReleaseViaRedirect(info, includePrereleases); ok {
 			return fallback
 		}
 		info.Error = fmt.Sprintf("update check failed: %v", err)
@@ -251,7 +280,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 		cachedInfo := cached.info
 		cachedInfo.CurrentVersion = info.CurrentVersion
 		cachedInfo.CheckedAt = info.CheckedAt
-		cachedInfo.HasUpdate = isNewerVersion(cachedInfo.LatestVersion, cachedInfo.CurrentVersion)
+		cachedInfo.HasUpdate = shouldOfferRelease(cachedInfo.LatestVersion, cachedInfo.CurrentVersion, includePrereleases, cachedInfo.IsPrerelease)
 		cachedInfo.Error = ""
 		return cachedInfo
 	}
@@ -260,7 +289,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 		return info
 	}
 	if resp.StatusCode != http.StatusOK {
-		if fallback, ok := fetchLatestReleaseViaRedirect(info); ok {
+		if fallback, ok := fetchLatestReleaseViaRedirect(info, includePrereleases); ok {
 			return fallback
 		}
 		info.Error = fmt.Sprintf("GitHub API returned status %d", resp.StatusCode)
@@ -271,7 +300,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 	if includePrereleases {
 		var rels []githubRelease
 		if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
-			if fallback, ok := fetchLatestReleaseViaRedirect(info); ok {
+			if fallback, ok := fetchLatestReleaseViaRedirect(info, includePrereleases); ok {
 				return fallback
 			}
 			info.Error = fmt.Sprintf("failed to decode releases: %v", err)
@@ -293,7 +322,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 		}
 	} else {
 		if err := json.NewDecoder(resp.Body).Decode(&chosen); err != nil {
-			if fallback, ok := fetchLatestReleaseViaRedirect(info); ok {
+			if fallback, ok := fetchLatestReleaseViaRedirect(info, includePrereleases); ok {
 				return fallback
 			}
 			info.Error = fmt.Sprintf("failed to decode release: %v", err)
@@ -301,7 +330,7 @@ func fetchLatestReleaseInfo(includePrereleases bool) UpdateInfo {
 		}
 	}
 
-	info = populateUpdateInfoFromRelease(info, chosen)
+	info = populateUpdateInfoFromRelease(info, chosen, includePrereleases)
 
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		updateCacheMu.Lock()
