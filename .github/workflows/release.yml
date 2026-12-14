@@ -97,7 +97,7 @@ jobs:
             dist/Outpost-windows-amd64.exe
             dist/SHA256SUMS.txt
             --title "Outpost ${TAG}"
-            --notes-file "release-notes-${VERSION}.md"
+            --generate-notes
           )
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             RELEASE_ARGS+=(--prerelease)
