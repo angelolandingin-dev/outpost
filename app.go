@@ -459,11 +459,15 @@ func (a *App) omLogWatchLoop() {
 			a.mu.Lock()
 			byMsgID := make(map[string]int, len(a.messages))
 			byKey := make(map[string]int, len(a.messages))
+			byFileKey := make(map[string]int, len(a.messages))
 			for i := range a.messages {
 				if id := strings.ToLower(strings.TrimSpace(a.messages[i].MessageID)); id != "" {
 					byMsgID[id] = i
 				}
 				byKey[fmt.Sprintf("%s:%d", a.messages[i].Table, a.messages[i].LogID)] = i
+				if fk := fileDedupKey(a.messages[i]); fk != "" {
+					byFileKey[fk] = i
+				}
 			}
 			for _, dm := range diskMsgs {
 				idx := -1
@@ -478,12 +482,22 @@ func (a *App) omLogWatchLoop() {
 					}
 				}
 				if idx == -1 {
+					if fk := fileDedupKey(dm); fk != "" {
+						if v, ok := byFileKey[fk]; ok && shouldMergeFileDuplicate(a.messages[v], dm) {
+							idx = v
+						}
+					}
+				}
+				if idx == -1 {
 					a.messages = append(a.messages, dm)
 					newIdx := len(a.messages) - 1
 					if id := strings.ToLower(strings.TrimSpace(dm.MessageID)); id != "" {
 						byMsgID[id] = newIdx
 					}
 					byKey[fmt.Sprintf("%s:%d", dm.Table, dm.LogID)] = newIdx
+					if fk := fileDedupKey(dm); fk != "" {
+						byFileKey[fk] = newIdx
+					}
 					newMsgs = append(newMsgs, dm)
 				} else {
 					cur := &a.messages[idx]
@@ -1387,63 +1401,22 @@ func (a *App) handleXMPPMessage(msg Message) {
 		}
 		resolveMessageIdentity(&msg, a.meta, a.status.SelfName)
 	}
-	// Deduplicate by MessageID; if an attachment/caption arrives for an existing ID, merge it instead of dropping
-	if id := strings.TrimSpace(msg.MessageID); id != "" {
-		for i := len(a.messages) - 1; i >= 0; i-- {
-			if a.messages[i].MessageID == id {
-				cur := &a.messages[i]
-				updated := false
-				if msg.IsFile && !cur.IsFile {
-					cur.IsFile = true
-					updated = true
-				}
-				if msg.FileName != "" && cur.FileName == "" {
-					cur.FileName = msg.FileName
-					updated = true
-				}
-				if msg.FilePath != "" && (cur.FilePath == "" || strings.EqualFold(cur.FileMode, "pending")) {
-					cur.FilePath = msg.FilePath
-					updated = true
-				}
-				if msg.FileSize != "" && cur.FileSize == "" {
-					cur.FileSize = msg.FileSize
-					updated = true
-				}
-				if msg.FileMode != "" && (cur.FileMode == "" || strings.EqualFold(cur.FileMode, "pending")) {
-					cur.FileMode = msg.FileMode
-					updated = true
-				}
-				if msg.FileDescription != "" && cur.FileDescription == "" {
-					cur.FileDescription = msg.FileDescription
-					updated = true
-				}
-				if msg.ImgWidth > 0 && cur.ImgWidth == 0 {
-					cur.ImgWidth = msg.ImgWidth
-					updated = true
-				}
-				if msg.ImgHeight > 0 && cur.ImgHeight == 0 {
-					cur.ImgHeight = msg.ImgHeight
-					updated = true
-				}
-				if msg.IsAcknowledgement && !cur.IsAcknowledgement {
-					cur.IsAcknowledgement = true
-					updated = true
-				}
-				if !updated {
-					a.mu.Unlock()
-					return
-				}
-				mergedMsg := *cur
-				profDir := a.profileDir
-				username := a.auth.Username
-				a.mu.Unlock()
-				go upsertOMLogMessage(profDir, username, mergedMsg)
-				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "om:message", mergedMsg)
-				}
-				return
-			}
+	// Deduplicate by MessageID or matching file attachment; merge richer metadata instead of duplicating
+	if existingIdx := findMatchingMessageLocked(a.messages, msg); existingIdx >= 0 {
+		cur := &a.messages[existingIdx]
+		if !mergeMessageMetadata(cur, msg) {
+			a.mu.Unlock()
+			return
 		}
+		mergedMsg := *cur
+		profDir := a.profileDir
+		username := a.auth.Username
+		a.mu.Unlock()
+		go upsertOMLogMessage(profDir, username, mergedMsg)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "om:message", mergedMsg)
+		}
+		return
 	}
 	a.messages = append(a.messages, msg)
 	a.status.MessageCount = len(a.messages)
@@ -4857,17 +4830,25 @@ func (a *App) recordOutgoingWithState(toJID, targetName, body, msgID, replyToID 
 			}
 		}
 	}
-	a.messages = append(a.messages, msg)
+	var emitMsg Message
+	if existingIdx := findMatchingMessageLocked(a.messages, msg); existingIdx >= 0 {
+		cur := &a.messages[existingIdx]
+		mergeMessageMetadata(cur, msg)
+		emitMsg = *cur
+	} else {
+		a.messages = append(a.messages, msg)
+		emitMsg = msg
+	}
 	a.status.MessageCount = len(a.messages)
 	a.status.LastSync = now.Format("15:04:05")
 	profDir := a.profileDir
 	username := a.auth.Username
 	a.mu.Unlock()
 
-	go a.deferOutgoingInsert(profDir, username, msg)
+	go a.deferOutgoingInsert(profDir, username, emitMsg)
 
 	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "om:message", msg)
+		runtime.EventsEmit(a.ctx, "om:message", emitMsg)
 	}
 }
 
@@ -4978,18 +4959,130 @@ func (a *App) recordOutgoingFile(toJID, targetName, filePath string, size int64,
 			msg.UserID = id
 		}
 	}
-	a.messages = append(a.messages, msg)
+	var emitMsg Message
+	if existingIdx := findMatchingMessageLocked(a.messages, msg); existingIdx >= 0 {
+		cur := &a.messages[existingIdx]
+		mergeMessageMetadata(cur, msg)
+		emitMsg = *cur
+	} else {
+		a.messages = append(a.messages, msg)
+		emitMsg = msg
+	}
 	a.status.MessageCount = len(a.messages)
 	a.status.LastSync = now.Format("15:04:05")
 	profDir := a.profileDir
 	username := a.auth.Username
 	a.mu.Unlock()
 
-	go a.deferOutgoingInsert(profDir, username, msg)
+	go a.deferOutgoingInsert(profDir, username, emitMsg)
 
 	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "om:message", msg)
+		runtime.EventsEmit(a.ctx, "om:message", emitMsg)
 	}
+}
+
+func fileDedupKey(m Message) string {
+	if !m.IsFile {
+		return ""
+	}
+	name := strings.TrimSpace(m.FileName)
+	if name == "" {
+		return ""
+	}
+	side := "R"
+	if m.IsOutgoing || m.Type == "S" {
+		side = "S"
+	}
+	return strings.ToLower(m.ConvoKey + "|" + side + "|" + m.Date + "|" + name)
+}
+
+func shouldMergeFileDuplicate(cur, incoming Message) bool {
+	curID := strings.TrimSpace(cur.MessageID)
+	incID := strings.TrimSpace(incoming.MessageID)
+	if curID != "" && incID != "" && strings.EqualFold(curID, incID) {
+		return true
+	}
+	// Merge when either copy lacks local file metadata or an ID (typical XMPP echo
+	// vs local recordOutgoingFile/DB row), while allowing two distinct full sends of
+	// the same filename with separate IDs.
+	curPending := strings.EqualFold(cur.FileMode, "pending") || strings.EqualFold(cur.FileMode, "file receiving")
+	incPending := strings.EqualFold(incoming.FileMode, "pending") || strings.EqualFold(incoming.FileMode, "file receiving")
+	return cur.FilePath == "" || incoming.FilePath == "" ||
+		cur.FileSize == "" || incoming.FileSize == "" ||
+		curPending || incPending ||
+		curID == "" || incID == ""
+}
+
+func findMatchingMessageLocked(messages []Message, incoming Message) int {
+	if id := strings.TrimSpace(incoming.MessageID); id != "" {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(strings.TrimSpace(messages[i].MessageID), id) {
+				return i
+			}
+		}
+	}
+	if fk := fileDedupKey(incoming); fk != "" {
+		for i := len(messages) - 1; i >= 0; i-- {
+			if fileDedupKey(messages[i]) == fk && shouldMergeFileDuplicate(messages[i], incoming) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func mergeMessageMetadata(cur *Message, incoming Message) bool {
+	updated := false
+	curPending := strings.EqualFold(cur.FileMode, "pending") || strings.EqualFold(cur.FileMode, "file receiving")
+	if strings.TrimSpace(cur.MessageID) == "" && strings.TrimSpace(incoming.MessageID) != "" {
+		cur.MessageID = incoming.MessageID
+		updated = true
+	}
+	if incoming.IsFile && !cur.IsFile {
+		cur.IsFile = true
+		updated = true
+	}
+	if incoming.FileName != "" && cur.FileName == "" {
+		cur.FileName = incoming.FileName
+		updated = true
+	}
+	if incoming.FilePath != "" && (cur.FilePath == "" || curPending) {
+		cur.FilePath = incoming.FilePath
+		updated = true
+	}
+	if incoming.FileSize != "" && (cur.FileSize == "" || curPending) {
+		cur.FileSize = incoming.FileSize
+		updated = true
+	}
+	if incoming.FileMode != "" && !strings.EqualFold(incoming.FileMode, "pending") && (cur.FileMode == "" || curPending) {
+		cur.FileMode = incoming.FileMode
+		updated = true
+	}
+	if incoming.FileDescription != "" && cur.FileDescription == "" {
+		cur.FileDescription = incoming.FileDescription
+		updated = true
+	}
+	if incoming.ImgWidth > 0 && cur.ImgWidth == 0 {
+		cur.ImgWidth = incoming.ImgWidth
+		updated = true
+	}
+	if incoming.ImgHeight > 0 && cur.ImgHeight == 0 {
+		cur.ImgHeight = incoming.ImgHeight
+		updated = true
+	}
+	if incoming.IsAcknowledgement && !cur.IsAcknowledgement {
+		cur.IsAcknowledgement = true
+		updated = true
+	}
+	if incoming.IsServerDelivered && !cur.IsServerDelivered {
+		cur.IsServerDelivered = true
+		updated = true
+	}
+	if incoming.IsDelivered && !cur.IsDelivered {
+		cur.IsDelivered = true
+		updated = true
+	}
+	return updated
 }
 
 func (a *App) ReactToMessage(req ReactRequest) (SendResult, error) {

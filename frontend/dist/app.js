@@ -8481,26 +8481,50 @@
 
     window.runtime.EventsOn("om:message", (msg) => {
       if (!msg) return;
-      if (msg.messageId) {
-        const existingIdx = state.messages.findIndex((m) => m.messageId === msg.messageId);
-        if (existingIdx !== -1) {
-          const cur = state.messages[existingIdx];
-          let changed = false;
-          for (const f of ["isFile", "fileName", "filePath", "fileSize", "fileMode", "fileDescription", "isAcknowledgement"]) {
-            const upgradePending = (f === "filePath" || f === "fileMode") && String(cur.fileMode || "").toLowerCase() === "pending";
-            if (msg[f] && (!cur[f] || upgradePending)) {
-              cur[f] = msg[f];
-              changed = true;
-            }
+      const incomingId = String(msg.messageId || "").trim().toLowerCase();
+      let existingIdx = -1;
+      if (incomingId) {
+        existingIdx = state.messages.findIndex((m) => String(m.messageId || "").trim().toLowerCase() === incomingId);
+      }
+      if (existingIdx === -1 && msg.table && msg.logId) {
+        existingIdx = state.messages.findIndex((m) => m.table === msg.table && m.logId === msg.logId);
+      }
+      if (existingIdx === -1 && msg.isFile && String(msg.fileName || "").trim()) {
+        const key = messageConvoKey(msg);
+        const fname = String(msg.fileName).trim().toLowerCase();
+        const side = msg.isOutgoing || msg.type === "S" ? "S" : "R";
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (!m.isFile || String(m.fileName || "").trim().toLowerCase() !== fname) continue;
+          if (messageConvoKey(m) !== key || m.date !== msg.date) continue;
+          const mSide = m.isOutgoing || m.type === "S" ? "S" : "R";
+          if (mSide !== side) continue;
+          const curPending = ["pending", "file receiving"].includes(String(m.fileMode || "").toLowerCase());
+          const incPending = ["pending", "file receiving"].includes(String(msg.fileMode || "").toLowerCase());
+          if (!m.filePath || !msg.filePath || !m.fileSize || !msg.fileSize || curPending || incPending || !m.messageId || !msg.messageId) {
+            existingIdx = i;
+            break;
           }
-          if (changed) {
-            if (cur.filePath) state.imageCache.delete(cur.filePath);
-            if (cur.fileName) state.imageCache.delete(cur.fileName);
-            renderSidebar();
-            if (state.activeConvo === messageConvoKey(cur)) renderTimeline(false);
-          }
-          return;
         }
+      }
+      if (existingIdx !== -1) {
+        const cur = state.messages[existingIdx];
+        let changed = false;
+        const curPending = ["pending", "file receiving"].includes(String(cur.fileMode || "").toLowerCase());
+        for (const f of ["messageId", "isFile", "fileName", "filePath", "fileSize", "fileMode", "fileDescription", "imgWidth", "imgHeight", "isAcknowledgement", "isDelivered", "isServerDelivered"]) {
+          const upgradePending = (f === "filePath" || f === "fileSize" || f === "fileMode") && curPending;
+          if (msg[f] && (!cur[f] || upgradePending)) {
+            cur[f] = msg[f];
+            changed = true;
+          }
+        }
+        if (changed) {
+          if (cur.filePath) state.imageCache.delete(cur.filePath);
+          if (cur.fileName) state.imageCache.delete(cur.fileName);
+          renderSidebar();
+          if (state.activeConvo === messageConvoKey(cur)) renderTimeline(false);
+        }
+        return;
       }
       state.messages.push(msg);
 
