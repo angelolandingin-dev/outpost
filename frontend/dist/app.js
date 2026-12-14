@@ -462,7 +462,7 @@
     const text = rawStr.includes("\r") ? rawStr.replace(/\r\n/g, "\n") : rawStr;
 
     // Fast path for plain single-line messages with no block markdown markers
-    if (!text.includes("\n") && !/^(?:#|>|\s*[-*+]|\s*\d+\.|```)/.test(text)) {
+    if (!text.includes("\n") && !text.includes("```") && !/^(?:#|>|\s*[-*+]|\s*\d+\.)/.test(text)) {
       const quick = `<p>${renderInlineMd(text)}</p>`;
       if (mdHtmlCache.size > 600) mdHtmlCache.clear();
       mdHtmlCache.set(rawStr, quick);
@@ -472,12 +472,16 @@
     // Extract fenced code blocks first (no giant data attribute — copy reads <code> textContent)
     const blocks = [];
     const placeholderText = text.includes("```")
-      ? text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      ? text.replace(/```(?:([a-zA-Z0-9_#+-]*)[ \t]*\n)?([\s\S]*?)```/g, (_, lang, code) => {
           const idx = blocks.length;
           const cleanCode = code.replace(/\n$/, "");
           const langLabel = lang ? esc(lang) : "code";
+          const codeHtml = window.OutpostHighlight
+            ? window.OutpostHighlight.highlight(cleanCode, lang)
+            : esc(cleanCode);
+          const langClass = lang ? ` language-${esc(lang.toLowerCase().replace(/[^a-z0-9_-]/g, ""))}` : "";
           blocks.push(
-            `<div class="md-code-block"><div class="md-code-head"><span>${langLabel}</span><button type="button" class="md-code-copy" data-copy-code="1">Copy</button></div><pre><code>${esc(cleanCode)}</code></pre></div>`
+            `<div class="md-code-block"><div class="md-code-head"><span>${langLabel}</span><button type="button" class="md-code-copy" data-copy-code="1">Copy</button></div><pre><code class="hljs${langClass}">${codeHtml}</code></pre></div>`
           );
           return `\n\u0000BLOCK${idx}\u0000\n`;
         })
