@@ -795,6 +795,22 @@
     }
   }
 
+  function formatLocalTimestamp(date = new Date()) {
+    const d = date instanceof Date ? date : new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+  }
+
+  function formatReactionTime(ts) {
+    const s = String(ts || "").trim();
+    if (!s) return "";
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}:\d{2})(?::\d{2})?/);
+    if (!m) return formatClock(s);
+    const day = formatDayLabel(m[1]);
+    const clk = formatClock(m[2]);
+    if (!day || day === "Today") return clk;
+    return `${day} · ${clk}`;
+  }
+
   function parseReactions(raw) {
     if (!raw) return [];
     const groups = new Map();
@@ -808,15 +824,26 @@
         const ts = (parts[2] || "").trim();
         if (!emoji) continue;
         if (!groups.has(emoji)) {
-          groups.set(emoji, { emoji, count: 0, users: [], mine: false });
+          groups.set(emoji, { emoji, count: 0, users: [], entries: [], mine: false, _seen: new Map() });
         }
         const g = groups.get(emoji);
-        g.count++;
-        g.users.push(ts ? `${user} (${ts})` : user);
-        if (selfLower && user.toLowerCase() === selfLower) g.mine = true;
+        const isMe = Boolean(selfLower && user.toLowerCase() === selfLower);
+        const key = user.toLowerCase();
+        const item = { user, ts, mine: isMe };
+        if (key && g._seen.has(key)) {
+          const prevIdx = g._seen.get(key);
+          g.entries[prevIdx] = item;
+          g.users[prevIdx] = ts ? `${user} (${ts})` : user;
+        } else {
+          if (key) g._seen.set(key, g.entries.length);
+          g.entries.push(item);
+          g.users.push(ts ? `${user} (${ts})` : user);
+          g.count++;
+        }
+        if (isMe) g.mine = true;
       }
     }
-    return Array.from(groups.values());
+    return Array.from(groups.values()).map(({ _seen, ...g }) => g);
   }
 
   function normalizeDateStr(d) {
@@ -3890,7 +3917,7 @@
       ? `<div class="reactions-row">${reactions
           .map(
             (r) =>
-              `<button class="reaction-chip ${r.mine ? "mine" : ""}" data-react-key="${esc(freshKey)}" data-react-emoji="${esc(r.mine ? "" : r.emoji)}" title="${esc(r.users.join("\n"))}${r.mine ? "\n(Click to remove)" : "\n(Click to react)"}">${esc(r.emoji)}<span class="rx-count">${r.count}</span></button>`
+              `<button class="reaction-chip ${r.mine ? "mine" : ""}" data-react-key="${esc(freshKey)}" data-react-emoji="${esc(r.mine ? "" : r.emoji)}" data-react-group-emoji="${esc(r.emoji)}">${esc(r.emoji)}<span class="rx-count">${r.count}</span></button>`
           )
           .join("")}</div>`
       : "";
@@ -4024,6 +4051,7 @@
   }
 
   function renderTimeline(forceScrollBottom = false) {
+    hideReactionPopover();
     renderHeader();
     const tl = $("timeline");
     const prevScrollTop = tl.scrollTop;
@@ -5478,6 +5506,54 @@
     picker.style.top = `${top}px`;
   }
 
+  let activeReactionChip = null;
+
+  function hideReactionPopover() {
+    activeReactionChip = null;
+    const pop = $("reactionPopover");
+    if (pop) pop.classList.add("hidden");
+  }
+
+  function showReactionPopover(chip) {
+    const pop = $("reactionPopover");
+    if (!pop || !chip) return;
+    const msgKey = chip.dataset.reactKey;
+    const emoji = chip.dataset.reactGroupEmoji || chip.dataset.reactEmoji || "";
+    const msg = state.messages.find((m) => `${m.table}:${m.logId}` === msgKey);
+    if (!msg) return hideReactionPopover();
+    const group = parseReactions(msg.reactedUsers).find((r) => r.emoji === emoji);
+    if (!group || !group.entries.length) return hideReactionPopover();
+
+    activeReactionChip = chip;
+    const maxVisible = 8;
+    const shown = group.entries.slice(0, maxVisible);
+    const extra = group.entries.length - shown.length;
+    const rowsHtml = shown
+      .map((item) => {
+        const name = item.user || "Someone";
+        const timeStr = formatReactionTime(item.ts);
+        return `<div class="rx-pop-row"><span class="rx-pop-name">${esc(name)}${item.mine ? '<span class="rx-pop-you">You</span>' : ""}</span>${timeStr ? `<span class="rx-pop-time">${esc(timeStr)}</span>` : ""}</div>`;
+      })
+      .join("");
+    const moreHtml = extra > 0 ? `<div class="rx-pop-more">+${extra} more</div>` : "";
+    const countLabel = group.count === 1 ? "1 reaction" : `${group.count} reactions`;
+    const footLabel = group.mine ? "Click to remove your reaction" : "Click to add reaction";
+
+    pop.innerHTML =
+      `<div class="rx-pop-head"><span class="rx-pop-emoji">${esc(group.emoji)}</span><span class="rx-pop-title">${esc(countLabel)}</span></div>` +
+      `<div class="rx-pop-list">${rowsHtml}${moreHtml}</div>` +
+      `<div class="rx-pop-foot">${esc(footLabel)}</div>`;
+    pop.classList.remove("hidden");
+
+    const rect = chip.getBoundingClientRect();
+    const popW = pop.offsetWidth || 220;
+    const popH = pop.offsetHeight || 96;
+    const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left + rect.width / 2 - popW / 2));
+    const top = rect.top - popH - 8 > 44 ? rect.top - popH - 8 : rect.bottom + 8;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
   function applyLocalReaction(msg, emoji) {
     const selfName = (state.status.selfName || "You").trim();
     const selfLower = selfName.toLowerCase();
@@ -5490,9 +5566,7 @@
         return !selfLower || u !== selfLower;
       });
     if (emoji) {
-      const now = new Date();
-      const ts = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
-      entries.push(`${selfName}||${emoji}||${ts}`);
+      entries.push(`${selfName}||${emoji}||${formatLocalTimestamp(new Date())}`);
     }
     msg.reactedUsers = entries.join(";");
   }
@@ -6930,6 +7004,7 @@
 
       const reactChip = e.target.closest("[data-react-key]");
       if (reactChip) {
+        hideReactionPopover();
         sendReaction(reactChip.dataset.reactKey, reactChip.dataset.reactEmoji || "");
         return;
       }
@@ -7084,6 +7159,25 @@
         api()?.OpenExternalURL(link.dataset.extUrl);
       }
     };
+
+    const timelineEl = $("timeline");
+    timelineEl.addEventListener("mouseover", (e) => {
+      const chip = e.target.closest(".reaction-chip");
+      if (chip) {
+        if (chip !== activeReactionChip) showReactionPopover(chip);
+      } else if (activeReactionChip) {
+        hideReactionPopover();
+      }
+    });
+    timelineEl.addEventListener("mouseleave", hideReactionPopover);
+    timelineEl.addEventListener("focusin", (e) => {
+      const chip = e.target.closest(".reaction-chip");
+      if (chip) showReactionPopover(chip);
+    });
+    timelineEl.addEventListener("focusout", (e) => {
+      if (e.target.closest(".reaction-chip")) hideReactionPopover();
+    });
+    timelineEl.addEventListener("scroll", hideReactionPopover, { passive: true });
 
     // Markdown modal wiring
     const closeMdModal = () => $("mdPreviewBackdrop").classList.add("hidden");
@@ -8547,7 +8641,7 @@
         .filter(Boolean)
         .filter((e) => (e.split("||")[0] || "").trim().toLowerCase() !== reactor.toLowerCase());
       if (ev.emoji) {
-        entries.push(`${reactor}||${ev.emoji}||${new Date().toISOString().slice(0, 19).replace("T", " ")}`);
+        entries.push(`${reactor}||${ev.emoji}||${formatLocalTimestamp(new Date())}`);
       }
       msg.reactedUsers = entries.join(";");
       renderTimeline(false);
