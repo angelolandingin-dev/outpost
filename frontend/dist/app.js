@@ -115,6 +115,8 @@
       chatPattern: "none",
       chatWallpaper: "",
       wallpaperDim: 55,
+      wallpaperMatchSaturation: 35,
+      wallpaperMatchBrightness: 12,
       fontFamily: "system",
       chatStyle: "bubbles",
       density: "comfortable",
@@ -2045,9 +2047,67 @@
     state.buzzBannerTimer = setTimeout(() => $("buzzBanner").classList.add("hidden"), 8000);
   }
 
-  // Extract Opera GX-style matching dark/light background & vibrant accent from a wallpaper image
-  // mode: "auto" (detect from wallpaper brightness), "dark", or "light"
-  function extractThemeColorsFromDataURL(dataUrl, mode = "auto") {
+  // Extract Opera GX-style matching dark/light background & vibrant accent from a wallpaper image.
+  // Sampling is cached per wallpaper path so dragging the color strength / brightness sliders
+  // recomputes background + contrast-safe accent synchronously with zero lag.
+  const wallpaperPaletteCache = new Map();
+
+  function rgbToHsl(r, g, b) {
+    const rn = r / 255, gn = g / 255, bn = b / 255;
+    const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn);
+    const l = (max + min) / 2;
+    if (max === min) return { h: 0, s: 0, l };
+    const d = max - min;
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h = 0;
+    if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+    else if (max === gn) h = ((bn - rn) / d + 2) * 60;
+    else h = ((rn - gn) / d + 4) * 60;
+    return { h, s, l };
+  }
+
+  function hslToRgb(h, s, l) {
+    const hn = ((h % 360) + 360) % 360 / 360;
+    if (s <= 0) {
+      const v = Math.round(Math.max(0, Math.min(1, l)) * 255);
+      return [v, v, v];
+    }
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const hue2rgb = (t) => {
+      if (t < 0) t += 1;
+      if (t > 1) t -= 1;
+      if (t < 1 / 6) return p + (q - p) * 6 * t;
+      if (t < 1 / 2) return q;
+      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+      return p;
+    };
+    return [
+      Math.round(Math.max(0, Math.min(1, hue2rgb(hn + 1 / 3))) * 255),
+      Math.round(Math.max(0, Math.min(1, hue2rgb(hn))) * 255),
+      Math.round(Math.max(0, Math.min(1, hue2rgb(hn - 1 / 3))) * 255),
+    ];
+  }
+
+  function relLuminance(r, g, b) {
+    const lin = (v) => {
+      const c = v / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  function contrastRatio(rgbA, rgbB) {
+    const l1 = relLuminance(rgbA[0], rgbA[1], rgbA[2]);
+    const l2 = relLuminance(rgbB[0], rgbB[1], rgbB[2]);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function rgbToHex(r, g, b) {
+    return "#" + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
+  }
+
+  function sampleWallpaperPaletteFromDataURL(dataUrl) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
@@ -2080,36 +2140,28 @@
           }
           if (!bgCount) return reject(new Error("Empty image"));
 
-          // Build an ambient background tint from the image's average hue
           const avgR = bgR / bgCount, avgG = bgG / bgCount, avgB = bgB / bgCount;
-          const avgLum = (0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB) / 255;
-          const toHex = (r, g, b) =>
-            "#" + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
-
-          const isLight = mode === "light" ? true : mode === "dark" ? false : avgLum >= 0.56;
-          const bgHex = isLight
-            ? toHex(226 + (avgR - 128) * 0.14, 226 + (avgG - 128) * 0.14, 226 + (avgB - 128) * 0.14)
-            : toHex(12 + avgR * 0.14, 13 + avgG * 0.14, 18 + avgB * 0.16);
+          const avgLum = relLuminance(avgR, avgG, avgB);
+          const bgHsl = rgbToHsl(avgR, avgG, avgB);
 
           let best = null;
           for (const b of buckets.values()) {
             if (!best || b.score > best.score) best = b;
           }
-          let accR = best ? best.r / best.n : avgR;
-          let accG = best ? best.g / best.n : avgG;
-          let accB = best ? best.b / best.n : avgB;
-          // Boost visibility so accent pops cleanly against the chosen background
-          const accLum = (0.2126 * accR + 0.7152 * accG + 0.0722 * accB) / 255;
-          if (!isLight && accLum < 0.42) {
-            const lift = 0.48 / Math.max(accLum, 0.15);
-            accR = Math.min(245, accR * lift);
-            accG = Math.min(245, accG * lift);
-            accB = Math.min(245, accB * lift);
-          } else if (isLight && accLum > 0.58) {
-            const scale = 0.45 / accLum;
-            accR *= scale; accG *= scale; accB *= scale;
-          }
-          resolve({ bgColor: bgHex, accent: toHex(accR, accG, accB), isLight });
+          const accR = best ? best.r / best.n : avgR;
+          const accG = best ? best.g / best.n : avgG;
+          const accB = best ? best.b / best.n : avgB;
+          const accHsl = rgbToHsl(accR, accG, accB);
+
+          resolve({
+            bgH: bgHsl.s < 0.05 && accHsl.s >= 0.08 ? accHsl.h : bgHsl.h,
+            bgS: bgHsl.s,
+            bgL: bgHsl.l,
+            avgLum,
+            accH: accHsl.h,
+            accS: accHsl.s,
+            accL: accHsl.l,
+          });
         } catch (e) {
           reject(e);
         }
@@ -2119,24 +2171,88 @@
     });
   }
 
+  function computeWallpaperThemeColors(palette, satPct, brightPct) {
+    const sat = Math.max(0, Math.min(100, Number(satPct ?? 35))) / 100;
+    const bright = Math.max(0, Math.min(100, Number(brightPct ?? 12))) / 100;
+
+    // 0% saturation = pure neutral black/gray/white; 100% = strong wallpaper hue tint.
+    const maxBgSat = palette.bgS < 0.04 && palette.accS < 0.04 ? 0 : Math.min(0.92, Math.max(palette.bgS, 0.55));
+    const bgS = sat === 0 ? 0 : sat * maxBgSat;
+    const bgRgb = hslToRgb(palette.bgH, bgS, bright);
+    const bgLum = relLuminance(bgRgb[0], bgRgb[1], bgRgb[2]);
+    const isLight = bgLum >= 0.36;
+
+    // Recalculate accent for WCAG >= 4.5:1 contrast against the resulting background.
+    const accS = palette.accS < 0.08 ? palette.accS : Math.max(0.55, Math.min(0.88, palette.accS * 1.15));
+    const preferredL = isLight ? 0.38 : 0.64;
+    let bestPassing = null;
+    let bestFallback = null;
+    for (let step = 2; step <= 48; step++) {
+      const candL = step * 0.02;
+      const candRgb = hslToRgb(palette.accH, accS, candL);
+      const cr = contrastRatio(candRgb, bgRgb);
+      if (!bestFallback || cr > bestFallback.cr) {
+        bestFallback = { rgb: candRgb, cr, l: candL };
+      }
+      if (cr >= 4.5) {
+        const dist = Math.abs(candL - preferredL);
+        if (!bestPassing || dist < bestPassing.dist) {
+          bestPassing = { rgb: candRgb, cr, dist };
+        }
+      }
+    }
+    const chosenAcc = (bestPassing || bestFallback).rgb;
+
+    return {
+      bgColor: rgbToHex(bgRgb[0], bgRgb[1], bgRgb[2]),
+      accent: rgbToHex(chosenAcc[0], chosenAcc[1], chosenAcc[2]),
+      isLight,
+    };
+  }
+
+  async function getWallpaperPalette(wallpaperPath) {
+    if (wallpaperPaletteCache.has(wallpaperPath)) {
+      return wallpaperPaletteCache.get(wallpaperPath);
+    }
+    const dataUrl = await api().GetImageDataURL(wallpaperPath);
+    if (!dataUrl) return null;
+    const palette = await sampleWallpaperPaletteFromDataURL(dataUrl);
+    wallpaperPaletteCache.set(wallpaperPath, palette);
+    return palette;
+  }
+
+  function applyComputedWallpaperColors(palette, satPct, brightPct, silent = false) {
+    if (!palette || !state.draftConfig) return;
+    const { bgColor, accent, isLight } = computeWallpaperThemeColors(palette, satPct, brightPct);
+    const curTheme = String(state.draftConfig.theme || "obsidian").toLowerCase();
+    const curIsLight = ["light", "latte", "solarized", "sakura"].includes(curTheme);
+    if (isLight && !curIsLight) {
+      state.draftConfig.theme = "light";
+    } else if (!isLight && curIsLight) {
+      state.draftConfig.theme = "obsidian";
+    }
+    state.draftConfig.bgColor = bgColor;
+    state.draftConfig.accent = accent;
+    syncSettingsUI(state.draftConfig);
+    applyAppearance(state.draftConfig);
+    if (!silent) showToast(`Matched ${isLight ? "light" : "dark"} colors: ${bgColor} / ${accent}`, "success", 2200);
+  }
+
   async function applyAutoThemeFromWallpaper(wallpaperPath, silent = false, mode = "auto") {
     if (!wallpaperPath || !state.draftConfig) return;
     try {
-      const dataUrl = await api().GetImageDataURL(wallpaperPath);
-      if (!dataUrl) return;
-      const { bgColor, accent, isLight } = await extractThemeColorsFromDataURL(dataUrl, mode);
-      const curTheme = String(state.draftConfig.theme || "obsidian").toLowerCase();
-      const curIsLight = ["light", "latte", "solarized", "sakura"].includes(curTheme);
-      if (isLight && !curIsLight) {
-        state.draftConfig.theme = "light";
-      } else if (!isLight && curIsLight) {
-        state.draftConfig.theme = "obsidian";
+      const palette = await getWallpaperPalette(wallpaperPath);
+      if (!palette) return;
+      if (mode === "dark") {
+        state.draftConfig.wallpaperMatchBrightness = 12;
+      } else if (mode === "light") {
+        state.draftConfig.wallpaperMatchBrightness = 90;
+      } else if (mode === "auto") {
+        state.draftConfig.wallpaperMatchBrightness = palette.avgLum >= 0.40 ? 90 : 12;
       }
-      state.draftConfig.bgColor = bgColor;
-      state.draftConfig.accent = accent;
-      syncSettingsUI(state.draftConfig);
-      applyAppearance(state.draftConfig);
-      if (!silent) showToast(`Matched ${isLight ? "light" : "dark"} colors: ${bgColor} / ${accent}`, "success", 2200);
+      const sat = state.draftConfig.wallpaperMatchSaturation ?? 35;
+      const bright = state.draftConfig.wallpaperMatchBrightness ?? 12;
+      applyComputedWallpaperColors(palette, sat, bright, silent);
     } catch (err) {
       if (!silent) showToast("Could not extract colors from wallpaper", "error", 2400);
     }
@@ -5786,6 +5902,22 @@
     const hasWp = Boolean((cfg.chatWallpaper || "").trim());
     const wpMatchRow = $("wallpaperMatchRow");
     if (wpMatchRow) wpMatchRow.style.opacity = hasWp ? "1" : "0.45";
+    const wpMatchSatRow = $("wallpaperMatchSatRow");
+    if (wpMatchSatRow) wpMatchSatRow.style.opacity = hasWp ? "1" : "0.45";
+    const wpMatchBrightRow = $("wallpaperMatchBrightRow");
+    if (wpMatchBrightRow) wpMatchBrightRow.style.opacity = hasWp ? "1" : "0.45";
+    const wpSat = cfg.wallpaperMatchSaturation ?? 35;
+    if ($("wallpaperMatchSatRange")) {
+      $("wallpaperMatchSatRange").value = String(wpSat);
+      $("wallpaperMatchSatRange").disabled = !hasWp;
+    }
+    if ($("wallpaperMatchSatVal")) $("wallpaperMatchSatVal").textContent = wpSat + "%";
+    const wpBright = cfg.wallpaperMatchBrightness ?? 12;
+    if ($("wallpaperMatchBrightRange")) {
+      $("wallpaperMatchBrightRange").value = String(wpBright);
+      $("wallpaperMatchBrightRange").disabled = !hasWp;
+    }
+    if ($("wallpaperMatchBrightVal")) $("wallpaperMatchBrightVal").textContent = wpBright + "%";
     const activeWpMode = ["light", "latte", "solarized", "sakura"].includes(String(cfg.theme || "").toLowerCase()) ? "light" : "dark";
     document.querySelectorAll("#wallpaperMatchModePicker button").forEach((b) => {
       b.disabled = !hasWp;
@@ -8073,6 +8205,38 @@
       };
     }
 
+    const onWallpaperMatchSlider = async (field, valElId, val) => {
+      if (!state.draftConfig) return;
+      const num = Math.max(0, Math.min(100, Number(val)));
+      state.draftConfig[field] = num;
+      if ($(valElId)) $(valElId).textContent = num + "%";
+      const wp = (state.draftConfig.chatWallpaper || "").trim();
+      if (!wp) return;
+      const cached = wallpaperPaletteCache.get(wp);
+      if (cached) {
+        applyComputedWallpaperColors(
+          cached,
+          state.draftConfig.wallpaperMatchSaturation ?? 35,
+          state.draftConfig.wallpaperMatchBrightness ?? 12,
+          true
+        );
+      } else {
+        await applyAutoThemeFromWallpaper(wp, true, "custom");
+      }
+    };
+
+    if ($("wallpaperMatchSatRange")) {
+      $("wallpaperMatchSatRange").oninput = (e) => {
+        onWallpaperMatchSlider("wallpaperMatchSaturation", "wallpaperMatchSatVal", e.target.value);
+      };
+    }
+
+    if ($("wallpaperMatchBrightRange")) {
+      $("wallpaperMatchBrightRange").oninput = (e) => {
+        onWallpaperMatchSlider("wallpaperMatchBrightness", "wallpaperMatchBrightVal", e.target.value);
+      };
+    }
+
     if ($("autoThemeWallpaperToggle")) {
       $("autoThemeWallpaperToggle").onchange = async (e) => {
         if (!state.draftConfig) return;
@@ -8336,8 +8500,8 @@
 
     $("exportThemeBtn").onclick = () => {
       if (!state.draftConfig) return;
-      const { theme, accent, bgColor, outgoingColor, chatPattern, chatWallpaper, wallpaperDim, fontFamily, chatStyle, density, fontSize, bubbleRadius, sidebarWidth, messageMaxWidth, showAvatars, use24Hour, customCss } = state.draftConfig;
-      const json = JSON.stringify({ theme, accent, bgColor, outgoingColor, chatPattern, chatWallpaper, wallpaperDim, fontFamily, chatStyle, density, fontSize, bubbleRadius, sidebarWidth, messageMaxWidth, showAvatars, use24Hour, customCss }, null, 2);
+      const { theme, accent, bgColor, outgoingColor, chatPattern, chatWallpaper, wallpaperDim, wallpaperMatchSaturation, wallpaperMatchBrightness, fontFamily, chatStyle, density, fontSize, bubbleRadius, sidebarWidth, messageMaxWidth, showAvatars, use24Hour, customCss } = state.draftConfig;
+      const json = JSON.stringify({ theme, accent, bgColor, outgoingColor, chatPattern, chatWallpaper, wallpaperDim, wallpaperMatchSaturation, wallpaperMatchBrightness, fontFamily, chatStyle, density, fontSize, bubbleRadius, sidebarWidth, messageMaxWidth, showAvatars, use24Hour, customCss }, null, 2);
       navigator.clipboard?.writeText(json).then(() => showToast("Theme JSON copied to clipboard", "success", 2200));
     };
 
@@ -8348,6 +8512,7 @@
         const imported = JSON.parse(text);
         const allowedKeys = [
           "theme", "accent", "bgColor", "outgoingColor", "chatPattern", "chatWallpaper", "wallpaperDim",
+          "wallpaperMatchSaturation", "wallpaperMatchBrightness",
           "fontFamily", "chatStyle", "density", "fontSize", "bubbleRadius", "sidebarWidth",
           "messageMaxWidth", "showAvatars", "use24Hour", "customCss"
         ];
@@ -8374,6 +8539,8 @@
         chatPattern: "none",
         chatWallpaper: "",
         wallpaperDim: 55,
+        wallpaperMatchSaturation: 35,
+        wallpaperMatchBrightness: 12,
         fontFamily: "system",
         chatStyle: "bubbles",
         density: "comfortable",

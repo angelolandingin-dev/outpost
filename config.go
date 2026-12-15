@@ -18,9 +18,11 @@ type AppConfig struct {
 	BgColor          string   `json:"bgColor"`
 	OutgoingColor    string   `json:"outgoingColor"`
 	ChatPattern      string   `json:"chatPattern"`
-	ChatWallpaper          string   `json:"chatWallpaper"`
-	WallpaperDim           int      `json:"wallpaperDim"`
-	AutoThemeFromWallpaper bool     `json:"autoThemeFromWallpaper"`
+	ChatWallpaper            string   `json:"chatWallpaper"`
+	WallpaperDim             int      `json:"wallpaperDim"`
+	WallpaperMatchSaturation int      `json:"wallpaperMatchSaturation"`
+	WallpaperMatchBrightness int      `json:"wallpaperMatchBrightness"`
+	AutoThemeFromWallpaper   bool     `json:"autoThemeFromWallpaper"`
 	FontFamily       string   `json:"fontFamily"`
 	ChatStyle        string   `json:"chatStyle"`
 	Density          string   `json:"density"`
@@ -77,9 +79,11 @@ func defaultConfig() AppConfig {
 		BgColor:          "",
 		OutgoingColor:    "",
 		ChatPattern:      "none",
-		ChatWallpaper:          "",
-		WallpaperDim:           55,
-		AutoThemeFromWallpaper: false,
+		ChatWallpaper:            "",
+		WallpaperDim:             55,
+		WallpaperMatchSaturation: 35,
+		WallpaperMatchBrightness: 12,
+		AutoThemeFromWallpaper:   false,
 		FontFamily:       "system",
 		ChatStyle:        "bubbles",
 		Density:          "comfortable",
@@ -185,6 +189,16 @@ func normalizeConfig(cfg *AppConfig) {
 	}
 	if cfg.WallpaperDim < 0 || cfg.WallpaperDim > 90 {
 		cfg.WallpaperDim = 55
+	}
+	if cfg.WallpaperMatchSaturation < 0 {
+		cfg.WallpaperMatchSaturation = 0
+	} else if cfg.WallpaperMatchSaturation > 100 {
+		cfg.WallpaperMatchSaturation = 100
+	}
+	if cfg.WallpaperMatchBrightness < 0 {
+		cfg.WallpaperMatchBrightness = 0
+	} else if cfg.WallpaperMatchBrightness > 100 {
+		cfg.WallpaperMatchBrightness = 100
 	}
 	if cfg.FontSize < 12 || cfg.FontSize > 18 {
 		cfg.FontSize = 14
