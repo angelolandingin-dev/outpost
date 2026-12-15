@@ -6579,7 +6579,9 @@ select, .text-input {
   margin-bottom: 6px;
 }
 .edit-room-count {
-  background: var(--secondary, #eee);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  border: 1px solid var(--border);
   border-radius: 999px;
   padding: 1px 8px;
   font-size: 11px;
@@ -6608,7 +6610,7 @@ select, .text-input {
   font-size: 13px;
 }
 .edit-room-row:hover {
-  background: var(--secondary, #f4f4f4);
+  background: var(--bg-hover);
 }
 .edit-room-row.locked {
   cursor: default;
