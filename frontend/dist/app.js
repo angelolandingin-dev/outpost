@@ -2221,7 +2221,7 @@
     return palette;
   }
 
-  function applyComputedWallpaperColors(palette, satPct, brightPct, silent = false) {
+  function applyComputedWallpaperColors(palette, satPct, brightPct, silent = false, liveOnly = false) {
     if (!palette || !state.draftConfig) return;
     const { bgColor, accent, isLight } = computeWallpaperThemeColors(palette, satPct, brightPct);
     const curTheme = String(state.draftConfig.theme || "obsidian").toLowerCase();
@@ -2233,6 +2233,15 @@
     }
     state.draftConfig.bgColor = bgColor;
     state.draftConfig.accent = accent;
+    if (liveOnly) {
+      applyThemeColorVars(state.draftConfig);
+      if ($("accentInput")) $("accentInput").value = accent;
+      if ($("accentHexLabel")) $("accentHexLabel").textContent = accent.toLowerCase();
+      if ($("bgColorInput")) $("bgColorInput").value = bgColor;
+      if ($("bgHexLabel")) $("bgHexLabel").textContent = bgColor.toLowerCase();
+      if ($("outgoingColorInput") && !state.draftConfig.outgoingColor) $("outgoingColorInput").value = accent;
+      return;
+    }
     syncSettingsUI(state.draftConfig);
     applyAppearance(state.draftConfig);
     if (!silent) showToast(`Matched ${isLight ? "light" : "dark"} colors: ${bgColor} / ${accent}`, "success", 2200);
@@ -2280,6 +2289,17 @@
     return out;
   }
 
+  function computeWallpaperTint(cfg) {
+    const dim = Math.max(0, Math.min(90, Number(cfg.wallpaperDim ?? 55))) / 100;
+    const customBg = String(cfg.bgColor || "").trim();
+    let isLight = ["light", "latte", "solarized", "sakura"].includes(cfg.theme);
+    if (/^#[0-9a-f]{6}$/i.test(customBg)) {
+      const lum = 0.299 * parseInt(customBg.slice(1, 3), 16) + 0.587 * parseInt(customBg.slice(3, 5), 16) + 0.114 * parseInt(customBg.slice(5, 7), 16);
+      isLight = lum >= 138;
+    }
+    return isLight ? `rgba(255, 255, 255, ${dim})` : `rgba(10, 12, 18, ${dim})`;
+  }
+
   let wallpaperReqToken = 0;
   async function applyChatWallpaper(cfg) {
     const tl = $("timeline");
@@ -2287,14 +2307,21 @@
     if (!tl || !stage) return;
     const path = (cfg.chatWallpaper || "").trim();
     if (!path) {
+      delete stage.dataset.wpPath;
       tl.classList.remove("has-wallpaper");
       stage.classList.remove("has-wallpaper");
+      stage.style.removeProperty("--wp-tint");
       stage.style.removeProperty("background-image");
       stage.style.removeProperty("background-size");
       stage.style.removeProperty("background-position");
       tl.style.removeProperty("background-image");
       tl.style.removeProperty("background-size");
       tl.style.removeProperty("background-position");
+      return;
+    }
+    // Always update the CSS tint variable immediately without touching the base64 background-image
+    stage.style.setProperty("--wp-tint", computeWallpaperTint(cfg));
+    if (stage.dataset.wpPath === path && stage.classList.contains("has-wallpaper")) {
       return;
     }
     const token = ++wallpaperReqToken;
@@ -2305,32 +2332,24 @@
         if (dataUrl) state.imageCache.set(path, dataUrl);
       }
       if (token !== wallpaperReqToken || !dataUrl) return;
-      const dim = Math.max(0, Math.min(90, Number(cfg.wallpaperDim ?? 55))) / 100;
-      const customBg = String(cfg.bgColor || "").trim();
-      let isLight = ["light", "latte", "solarized", "sakura"].includes(cfg.theme);
-      if (/^#[0-9a-f]{6}$/i.test(customBg)) {
-        const lum = 0.299 * parseInt(customBg.slice(1, 3), 16) + 0.587 * parseInt(customBg.slice(3, 5), 16) + 0.114 * parseInt(customBg.slice(5, 7), 16);
-        isLight = lum >= 138;
-      }
-      const tint = isLight ? `rgba(255, 255, 255, ${dim})` : `rgba(10, 12, 18, ${dim})`;
+      stage.dataset.wpPath = path;
+      stage.style.setProperty("--wp-tint", computeWallpaperTint(cfg));
       tl.classList.add("has-wallpaper");
       stage.classList.add("has-wallpaper");
       // Anchor wallpaper to fixed-height .chat-stage so typing bar / reply strip never shifts it
-      stage.style.backgroundImage = `linear-gradient(${tint}, ${tint}), url("${dataUrl}")`;
+      stage.style.backgroundImage = `linear-gradient(var(--wp-tint), var(--wp-tint)), url("${dataUrl}")`;
       stage.style.backgroundSize = "cover";
       stage.style.backgroundPosition = "center";
       tl.style.removeProperty("background-image");
     } catch (_) {}
   }
 
-  function applyAppearance(cfg) {
+  function applyThemeColorVars(cfg) {
     const root = document.documentElement;
-    root.setAttribute("data-theme", cfg.theme || "obsidian");
-    root.setAttribute("data-density", cfg.density || "comfortable");
-    root.setAttribute("data-style", cfg.chatStyle || "bubbles");
-    root.setAttribute("data-pattern", cfg.chatPattern || "none");
-    root.setAttribute("data-avatars", cfg.showAvatars === false ? "false" : "true");
-
+    const theme = cfg.theme || "obsidian";
+    if (root.getAttribute("data-theme") !== theme) {
+      root.setAttribute("data-theme", theme);
+    }
     root.style.setProperty("--accent", cfg.accent || "#638cff");
     const bgVars = [
       "--bg-app", "--bg-rail", "--bg-sidebar", "--bg-canvas", "--bg-surface",
@@ -2377,6 +2396,20 @@
     } else {
       for (const v of bgVars) root.style.removeProperty(v);
     }
+    const tl = $("timeline");
+    const stage = tl ? tl.closest(".chat-stage") : null;
+    if (stage && stage.classList.contains("has-wallpaper")) {
+      stage.style.setProperty("--wp-tint", computeWallpaperTint(cfg));
+    }
+  }
+
+  function applyAppearance(cfg) {
+    const root = document.documentElement;
+    root.setAttribute("data-density", cfg.density || "comfortable");
+    root.setAttribute("data-style", cfg.chatStyle || "bubbles");
+    root.setAttribute("data-pattern", cfg.chatPattern || "none");
+    root.setAttribute("data-avatars", cfg.showAvatars === false ? "false" : "true");
+    applyThemeColorVars(cfg);
     root.style.setProperty("--font-size", (cfg.fontSize || 14) + "px");
     const uiScale = Math.max(85, Math.min(120, Number(cfg.uiScale || 100)));
     const z = uiScale / 100;
@@ -8205,36 +8238,59 @@
       };
     }
 
-    const onWallpaperMatchSlider = async (field, valElId, val) => {
+    let wpMatchRaf = 0;
+    const onWallpaperMatchSlider = (field, valElId, val) => {
       if (!state.draftConfig) return;
       const num = Math.max(0, Math.min(100, Number(val)));
       state.draftConfig[field] = num;
       if ($(valElId)) $(valElId).textContent = num + "%";
       const wp = (state.draftConfig.chatWallpaper || "").trim();
       if (!wp) return;
-      const cached = wallpaperPaletteCache.get(wp);
-      if (cached) {
-        applyComputedWallpaperColors(
-          cached,
-          state.draftConfig.wallpaperMatchSaturation ?? 35,
-          state.draftConfig.wallpaperMatchBrightness ?? 12,
-          true
-        );
-      } else {
-        await applyAutoThemeFromWallpaper(wp, true, "custom");
-      }
+      if (wpMatchRaf) cancelAnimationFrame(wpMatchRaf);
+      wpMatchRaf = requestAnimationFrame(async () => {
+        wpMatchRaf = 0;
+        const cached = wallpaperPaletteCache.get(wp);
+        if (cached) {
+          applyComputedWallpaperColors(
+            cached,
+            state.draftConfig.wallpaperMatchSaturation ?? 35,
+            state.draftConfig.wallpaperMatchBrightness ?? 12,
+            true,
+            true
+          );
+        } else {
+          const palette = await getWallpaperPalette(wp).catch(() => null);
+          if (palette && state.draftConfig) {
+            applyComputedWallpaperColors(
+              palette,
+              state.draftConfig.wallpaperMatchSaturation ?? 35,
+              state.draftConfig.wallpaperMatchBrightness ?? 12,
+              true,
+              true
+            );
+          }
+        }
+      });
+    };
+
+    const onWallpaperMatchCommit = () => {
+      if (!state.draftConfig) return;
+      syncSettingsUI(state.draftConfig);
+      applyAppearance(state.draftConfig);
     };
 
     if ($("wallpaperMatchSatRange")) {
       $("wallpaperMatchSatRange").oninput = (e) => {
         onWallpaperMatchSlider("wallpaperMatchSaturation", "wallpaperMatchSatVal", e.target.value);
       };
+      $("wallpaperMatchSatRange").onchange = onWallpaperMatchCommit;
     }
 
     if ($("wallpaperMatchBrightRange")) {
       $("wallpaperMatchBrightRange").oninput = (e) => {
         onWallpaperMatchSlider("wallpaperMatchBrightness", "wallpaperMatchBrightVal", e.target.value);
       };
+      $("wallpaperMatchBrightRange").onchange = onWallpaperMatchCommit;
     }
 
     if ($("autoThemeWallpaperToggle")) {
@@ -8293,12 +8349,22 @@
     }
 
     if ($("wallpaperDimRange")) {
+      let wpDimRaf = 0;
       $("wallpaperDimRange").oninput = (e) => {
         if (!state.draftConfig) return;
         state.draftConfig.wallpaperDim = Number(e.target.value);
         $("wallpaperDimVal").textContent = e.target.value + "%";
-        applyAppearance(state.draftConfig);
+        if (wpDimRaf) cancelAnimationFrame(wpDimRaf);
+        wpDimRaf = requestAnimationFrame(() => {
+          wpDimRaf = 0;
+          const tl = $("timeline");
+          const stage = tl ? tl.closest(".chat-stage") : null;
+          if (stage && stage.classList.contains("has-wallpaper")) {
+            stage.style.setProperty("--wp-tint", computeWallpaperTint(state.draftConfig));
+          }
+        });
       };
+      $("wallpaperDimRange").onchange = () => updateSettingsDirtyUI();
     }
 
     if ($("soundPresetPicker")) {
