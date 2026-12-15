@@ -370,8 +370,92 @@
     return /\.(md|markdown|mdown|mkd)$/i.test(String(p || ""));
   }
 
+  const MD_CACHE_MAX = 2500;
   const mdHtmlCache = new Map();
-  const INLINE_MD_HINT = /[`*_~[\]:]/;
+  const INLINE_MD_HINT = /[`*_~[\]]/;
+  const RE_MD_TABLE_SEP = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$/;
+  const RE_MD_BLOCK_TOKEN = /^\u0000BLOCK(\d+)\u0000$/;
+  const RE_MD_HR = /^(?:[-*_]\s*){3,}$/;
+  const RE_MD_HEADING = /^(#{1,6})\s+(.+)$/;
+  const RE_MD_HEADING_START = /^#{1,6}\s+/;
+  const RE_MD_QUOTE = /^\s*>\s?/;
+  const RE_MD_UL = /^\s*[-*+]\s+/;
+  const RE_MD_OL = /^\s*\d+\.\s+/;
+  const RE_MD_TASK = /^\[([ xX])\]\s+([\s\S]*)$/;
+  const RE_MD_SINGLE_BLOCK = /^(?:#|>|\s*[-*+]|\s*\d+\.)/;
+  const RE_MD_FENCE = /```(?:([a-zA-Z0-9_#+-]*)[ \t]*\n)?([\s\S]*?)```/g;
+
+  function mdCacheGet(key) {
+    const val = mdHtmlCache.get(key);
+    if (val !== undefined) {
+      mdHtmlCache.delete(key);
+      mdHtmlCache.set(key, val);
+    }
+    return val;
+  }
+
+  function mdCacheSet(key, val) {
+    if (mdHtmlCache.has(key)) mdHtmlCache.delete(key);
+    mdHtmlCache.set(key, val);
+    if (mdHtmlCache.size > MD_CACHE_MAX) {
+      const oldest = mdHtmlCache.keys().next().value;
+      if (oldest !== undefined) mdHtmlCache.delete(oldest);
+    }
+  }
+
+  function isMdTableSep(ln) {
+    return ln.includes("-") && ln.includes("|") && RE_MD_TABLE_SEP.test(ln);
+  }
+
+  function splitMdTableRow(ln) {
+    let s = ln.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const cells = [];
+    let cur = "";
+    let inCode = false;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === "\\" && k + 1 < s.length && s[k + 1] === "|") {
+        cur += "|";
+        k++;
+        continue;
+      }
+      if (ch === "`") inCode = !inCode;
+      if (ch === "|" && !inCode) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function parseMdTableAligns(ln) {
+    return splitMdTableRow(ln).map((c) => {
+      const left = c.startsWith(":");
+      const right = c.endsWith(":");
+      if (left && right) return "center";
+      if (right) return "right";
+      if (left) return "left";
+      return "";
+    });
+  }
+
+  function isMdBlockBoundary(ln, trimmed, nextLn) {
+    if (!trimmed) return true;
+    const c0 = trimmed.charCodeAt(0);
+    if (c0 === 0 && RE_MD_BLOCK_TOKEN.test(trimmed)) return true;
+    if (c0 === 35 && RE_MD_HEADING_START.test(ln)) return true;
+    if (c0 === 62 && RE_MD_QUOTE.test(ln)) return true;
+    if ((c0 === 45 || c0 === 42 || c0 === 43) && (RE_MD_UL.test(ln) || RE_MD_HR.test(trimmed))) return true;
+    if (c0 === 95 && RE_MD_HR.test(trimmed)) return true;
+    if (c0 >= 48 && c0 <= 57 && RE_MD_OL.test(ln)) return true;
+    if (nextLn !== undefined && ln.includes("|") && isMdTableSep(nextLn)) return true;
+    return false;
+  }
 
   let _mentionCacheKey = "";
   let _mentionCacheSet = null;
@@ -400,7 +484,8 @@
   function renderInlineMd(raw) {
     const str = String(raw || "");
     if (!str) return "";
-    if (!INLINE_MD_HINT.test(str) && !str.includes("@")) return esc(str);
+    const hasLink = str.includes("http") || str.includes("file://");
+    if (!hasLink && !INLINE_MD_HINT.test(str) && !str.includes("@")) return esc(str);
 
     const codeTokens = [];
     const mentionTokens = [];
@@ -467,23 +552,22 @@
   function renderMarkdown(raw) {
     const rawStr = String(raw || "");
     if (!rawStr.trim()) return "";
-    const cached = mdHtmlCache.get(rawStr);
+    const cached = mdCacheGet(rawStr);
     if (cached !== undefined) return cached;
 
     const text = rawStr.includes("\r") ? rawStr.replace(/\r\n/g, "\n") : rawStr;
 
     // Fast path for plain single-line messages with no block markdown markers
-    if (!text.includes("\n") && !text.includes("```") && !/^(?:#|>|\s*[-*+]|\s*\d+\.)/.test(text)) {
+    if (!text.includes("\n") && !text.includes("```") && !RE_MD_SINGLE_BLOCK.test(text)) {
       const quick = `<p>${renderInlineMd(text)}</p>`;
-      if (mdHtmlCache.size > 600) mdHtmlCache.clear();
-      mdHtmlCache.set(rawStr, quick);
+      mdCacheSet(rawStr, quick);
       return quick;
     }
 
     // Extract fenced code blocks first (no giant data attribute — copy reads <code> textContent)
     const blocks = [];
     const placeholderText = text.includes("```")
-      ? text.replace(/```(?:([a-zA-Z0-9_#+-]*)[ \t]*\n)?([\s\S]*?)```/g, (_, lang, code) => {
+      ? text.replace(RE_MD_FENCE, (_, lang, code) => {
           const idx = blocks.length;
           const cleanCode = code.replace(/\n$/, "");
           const langLabel = lang ? esc(lang) : "code";
@@ -502,42 +586,6 @@
     const out = [];
     let i = 0;
 
-    const isTableSep = (ln) => /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$/.test(ln);
-    const splitTableRow = (ln) => {
-      let s = ln.trim();
-      if (s.startsWith("|")) s = s.slice(1);
-      if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-      const cells = [];
-      let cur = "";
-      let inCode = false;
-      for (let k = 0; k < s.length; k++) {
-        const ch = s[k];
-        if (ch === "\\" && k + 1 < s.length && s[k + 1] === "|") {
-          cur += "|";
-          k++;
-          continue;
-        }
-        if (ch === "`") inCode = !inCode;
-        if (ch === "|" && !inCode) {
-          cells.push(cur.trim());
-          cur = "";
-          continue;
-        }
-        cur += ch;
-      }
-      cells.push(cur.trim());
-      return cells;
-    };
-    const parseTableAligns = (ln) =>
-      splitTableRow(ln).map((c) => {
-        const left = c.startsWith(":");
-        const right = c.endsWith(":");
-        if (left && right) return "center";
-        if (right) return "right";
-        if (left) return "left";
-        return "";
-      });
-
     while (i < lines.length) {
       const line = lines[i];
       const trimmed = line.trim();
@@ -547,37 +595,42 @@
         continue;
       }
 
-      const blkMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
-      if (blkMatch) {
-        out.push(blocks[Number(blkMatch[1])] || "");
-        i++;
-        continue;
+      const c0 = trimmed.charCodeAt(0);
+      if (c0 === 0) {
+        const blkMatch = trimmed.match(RE_MD_BLOCK_TOKEN);
+        if (blkMatch) {
+          out.push(blocks[Number(blkMatch[1])] || "");
+          i++;
+          continue;
+        }
       }
 
       // Horizontal rule
-      if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+      if ((c0 === 45 || c0 === 42 || c0 === 95) && RE_MD_HR.test(trimmed)) {
         out.push("<hr />");
         i++;
         continue;
       }
 
       // Headings
-      const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
-      if (hMatch) {
-        const lvl = hMatch[1].length;
-        out.push(`<h${lvl}>${renderInlineMd(hMatch[2].trim())}</h${lvl}>`);
-        i++;
-        continue;
+      if (c0 === 35) {
+        const hMatch = line.match(RE_MD_HEADING);
+        if (hMatch) {
+          const lvl = hMatch[1].length;
+          out.push(`<h${lvl}>${renderInlineMd(hMatch[2].trim())}</h${lvl}>`);
+          i++;
+          continue;
+        }
       }
 
       // GFM Table
-      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-        const headers = splitTableRow(line);
-        const aligns = parseTableAligns(lines[i + 1]);
+      if (line.includes("|") && i + 1 < lines.length && isMdTableSep(lines[i + 1])) {
+        const headers = splitMdTableRow(line);
+        const aligns = parseMdTableAligns(lines[i + 1]);
         i += 2;
         const rows = [];
         while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-          rows.push(splitTableRow(lines[i]));
+          rows.push(splitMdTableRow(lines[i]));
           i++;
         }
         const alignAttr = (ci) => (aligns[ci] ? ` style="text-align:${aligns[ci]}"` : "");
@@ -590,10 +643,10 @@
       }
 
       // Blockquote
-      if (/^\s*>\s?/.test(line)) {
+      if (c0 === 62 && RE_MD_QUOTE.test(line)) {
         const qLines = [];
-        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-          qLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        while (i < lines.length && RE_MD_QUOTE.test(lines[i])) {
+          qLines.push(lines[i].replace(RE_MD_QUOTE, ""));
           i++;
         }
         out.push(`<blockquote>${qLines.map((ql) => renderInlineMd(ql)).join("<br />")}</blockquote>`);
@@ -601,11 +654,11 @@
       }
 
       // Unordered / task list
-      if (/^\s*[-*+]\s+/.test(line)) {
+      if ((c0 === 45 || c0 === 42 || c0 === 43) && RE_MD_UL.test(line)) {
         const items = [];
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          const itemText = lines[i].replace(/^\s*[-*+]\s+/, "");
-          const task = itemText.match(/^\[([ xX])\]\s+([\s\S]*)$/);
+        while (i < lines.length && RE_MD_UL.test(lines[i])) {
+          const itemText = lines[i].replace(RE_MD_UL, "");
+          const task = itemText.charCodeAt(0) === 91 ? itemText.match(RE_MD_TASK) : null;
           if (task) {
             const done = task[1].toLowerCase() === "x";
             items.push(`<li class="md-task"><span class="md-check">${done ? "☑" : "☐"}</span><span>${renderInlineMd(task[2])}</span></li>`);
@@ -619,10 +672,10 @@
       }
 
       // Ordered list
-      if (/^\s*\d+\.\s+/.test(line)) {
+      if (c0 >= 48 && c0 <= 57 && RE_MD_OL.test(line)) {
         const items = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        while (i < lines.length && RE_MD_OL.test(lines[i])) {
+          items.push(`<li>${renderInlineMd(lines[i].replace(RE_MD_OL, ""))}</li>`);
           i++;
         }
         out.push(`<ol>${items.join("")}</ol>`);
@@ -631,18 +684,11 @@
 
       // Paragraph (accumulate consecutive plain lines)
       const pLines = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !/^\u0000BLOCK\d+\u0000$/.test(lines[i].trim()) &&
-        !/^(#{1,6})\s+/.test(lines[i]) &&
-        !/^\s*>\s?/.test(lines[i]) &&
-        !/^\s*[-*+]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i]) &&
-        !/^(?:[-*_]\s*){3,}$/.test(lines[i].trim()) &&
-        !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
-      ) {
-        pLines.push(renderInlineMd(lines[i]));
+      while (i < lines.length) {
+        const ln = lines[i];
+        const tr = ln.trim();
+        if (isMdBlockBoundary(ln, tr, i + 1 < lines.length ? lines[i + 1] : undefined)) break;
+        pLines.push(renderInlineMd(ln));
         i++;
       }
       if (pLines.length) {
@@ -651,8 +697,7 @@
     }
 
     const result = out.join("");
-    if (mdHtmlCache.size > 600) mdHtmlCache.clear();
-    mdHtmlCache.set(rawStr, result);
+    mdCacheSet(rawStr, result);
     return result;
   }
 
@@ -4294,19 +4339,19 @@
     }
 
     const msgById = buildMsgByIdMap();
-    let html = '<div class="timeline-inner">';
+    const parts = ['<div class="timeline-inner">'];
     if (state.loadedMonths.length < state.availableMonths.length) {
-      html += `<div class="load-older-inline"><button id="inlineLoadOlderBtn">Show previous messages</button></div>`;
+      parts.push(`<div class="load-older-inline"><button id="inlineLoadOlderBtn">Show previous messages</button></div>`);
     }
     let prev = null;
     for (let i = 0; i < visible.length; i++) {
       const next = i + 1 < visible.length ? visible[i + 1] : null;
-      html += renderMessageHTML(visible[i], i, prev, msgById, next);
+      parts.push(renderMessageHTML(visible[i], i, prev, msgById, next));
       prev = visible[i];
     }
-    html += "</div>";
+    parts.push("</div>");
 
-    tl.innerHTML = html;
+    tl.innerHTML = parts.join("");
     if (wasAtBottom) {
       state.pinBottom = true;
       scrollToBottom(false);
@@ -4314,6 +4359,7 @@
       tl.scrollTop = prevScrollTop;
     }
     hydrateInlineImages();
+    hydrateMarkdownPreviews();
     if (state.chatSearch) runChatSearch(false);
   }
 
@@ -4390,43 +4436,48 @@
       }
     });
     await Promise.all(workers);
-    hydrateMarkdownPreviews();
   }
 
+  let mdHydrateToken = 0;
   async function hydrateMarkdownPreviews() {
-    const boxes = document.querySelectorAll(".md-file-preview[data-md-path]");
+    const token = ++mdHydrateToken;
+    const boxes = Array.from(document.querySelectorAll(".md-file-preview[data-md-path]"));
+    if (!boxes.length) return;
+    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
     for (const box of boxes) {
+      if (token !== mdHydrateToken) return;
       if (box.dataset.mdLoaded === "1") continue;
       box.dataset.mdLoaded = "1";
       const p = box.dataset.mdPath;
       const bodyEl = box.querySelector(".md-file-body");
       if (!p || !bodyEl) continue;
-      const renderFullPreview = (rawText) => {
-        if (!rawText) {
-          bodyEl.innerHTML = `<span style="color:var(--text-3)">File not found on disk</span>`;
-          return;
+      let rawText;
+      if (state.mdCache.has(p)) {
+        rawText = state.mdCache.get(p);
+      } else {
+        try {
+          rawText = await api().GetTextFileContent(p);
+          state.mdCache.set(p, rawText);
+        } catch (err) {
+          state.mdCache.set(p, "");
+          if (token !== mdHydrateToken) return;
+          bodyEl.innerHTML = `<span style="color:var(--text-3)">${esc(String(err).replace(/^Error:\s*/i, "") || "Preview unavailable")}</span>`;
+          continue;
         }
+      }
+      if (token !== mdHydrateToken) return;
+      await nextFrame();
+      if (token !== mdHydrateToken) return;
+      if (!rawText) {
+        bodyEl.innerHTML = `<span style="color:var(--text-3)">File not found on disk</span>`;
+      } else {
         const limit = 48 * 1024;
         const truncated = rawText.length > limit;
         const content = truncated ? rawText.slice(0, limit) : rawText;
-        requestAnimationFrame(() => {
-          bodyEl.innerHTML =
-            renderMarkdown(content) +
-            (truncated ? `<p style="color:var(--text-3);font-size:11.5px;margin-top:8px;">Preview capped at 48 KB — click Expand to read the full document.</p>` : "");
-          if (state.pinBottom) scrollToBottom(false);
-        });
-      };
-      if (state.mdCache.has(p)) {
-        renderFullPreview(state.mdCache.get(p));
-        continue;
-      }
-      try {
-        const raw = await api().GetTextFileContent(p);
-        state.mdCache.set(p, raw);
-        renderFullPreview(raw);
-      } catch (err) {
-        state.mdCache.set(p, "");
-        bodyEl.innerHTML = `<span style="color:var(--text-3)">${esc(String(err).replace(/^Error:\s*/i, "") || "Preview unavailable")}</span>`;
+        bodyEl.innerHTML =
+          renderMarkdown(content) +
+          (truncated ? `<p style="color:var(--text-3);font-size:11.5px;margin-top:8px;">Preview capped at 48 KB — click Expand to read the full document.</p>` : "");
+        if (state.pinBottom) scrollToBottom(false);
       }
     }
   }
