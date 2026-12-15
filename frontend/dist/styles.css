@@ -4667,8 +4667,6 @@ html[data-theme="sakura"] .md-code-block {
 
 .msg-group {
   contain: layout style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 72px;
 }
 
 /* ================= SHARED HUB / REDESIGNED INSPECTOR ================= */

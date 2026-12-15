@@ -4312,12 +4312,67 @@
     }
   }
 
+  function buildReactionsRowHTML(msg) {
+    const freshKey = `${msg.table}:${msg.logId}`;
+    const reactions = parseReactions(msg.reactedUsers);
+    if (!reactions.length) return "";
+    return `<div class="reactions-row">${reactions
+      .map(
+        (r) =>
+          `<button class="reaction-chip ${r.mine ? "mine" : ""}" data-react-key="${esc(freshKey)}" data-react-emoji="${esc(r.mine ? "" : r.emoji)}" data-react-group-emoji="${esc(r.emoji)}">${esc(r.emoji)}<span class="rx-count">${r.count}</span></button>`
+      )
+      .join("")}</div>`;
+  }
+
+  function patchMessageReactionsInDOM(msg) {
+    if (!msg || !state.activeConvo || messageConvoKey(msg) !== state.activeConvo) return;
+    hideReactionPopover();
+    const key = `${msg.table}:${msg.logId}`;
+    const groupEl = document.querySelector(`.msg-group[data-msg-key="${CSS.escape(key)}"]`);
+    if (!groupEl) return;
+    const colEl = groupEl.querySelector(".msg-col");
+    if (!colEl) return;
+    const existing = colEl.querySelector(".reactions-row");
+    const html = buildReactionsRowHTML(msg);
+    if (!html) {
+      if (existing) existing.remove();
+      return;
+    }
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    const nextRow = tmp.firstElementChild;
+    if (existing) {
+      existing.replaceWith(nextRow);
+    } else {
+      const statusSub = colEl.querySelector(".msg-status-sub");
+      if (statusSub) colEl.insertBefore(nextRow, statusSub);
+      else colEl.appendChild(nextRow);
+    }
+  }
+
   function renderTimeline(forceScrollBottom = false) {
     hideReactionPopover();
     renderHeader();
     const tl = $("timeline");
     const prevScrollTop = tl.scrollTop;
     const wasAtBottom = forceScrollBottom || isNearBottom();
+
+    // When scrolled up, anchor to the first visible message so rebuilds never jump
+    let anchorKey = "";
+    let anchorOffset = 0;
+    if (!wasAtBottom) {
+      const tlTop = tl.getBoundingClientRect().top;
+      const groups = tl.querySelectorAll(".msg-group[data-msg-key]");
+      for (const g of groups) {
+        const rect = g.getBoundingClientRect();
+        if (rect.bottom > tlTop + 4) {
+          anchorKey = g.dataset.msgKey || "";
+          anchorOffset = rect.top - tlTop;
+          break;
+        }
+      }
+    }
+
     const visible = getVisibleMessages();
 
     if (!state.activeConvo) {
@@ -4356,7 +4411,18 @@
       state.pinBottom = true;
       scrollToBottom(false);
     } else {
-      tl.scrollTop = prevScrollTop;
+      state.pinBottom = false;
+      if (anchorKey) {
+        const el = tl.querySelector(`.msg-group[data-msg-key="${CSS.escape(anchorKey)}"]`);
+        if (el) {
+          const tlTop = tl.getBoundingClientRect().top;
+          tl.scrollTop += el.getBoundingClientRect().top - tlTop - anchorOffset;
+        } else {
+          tl.scrollTop = prevScrollTop;
+        }
+      } else {
+        tl.scrollTop = prevScrollTop;
+      }
     }
     hydrateInlineImages();
     hydrateMarkdownPreviews();
@@ -5866,7 +5932,7 @@
     const prevRaw = msg.reactedUsers || "";
     if (emoji) rememberEmoji(emoji);
     applyLocalReaction(msg, emoji);
-    renderTimeline(false);
+    patchMessageReactionsInDOM(msg);
 
     try {
       const res = await api().ReactToMessage({
@@ -5880,7 +5946,7 @@
       showToast(res.detail || (emoji ? `Reacted ${emoji}` : "Removed reaction"), "success", 1800);
     } catch (err) {
       msg.reactedUsers = prevRaw;
-      renderTimeline(false);
+      patchMessageReactionsInDOM(msg);
       showToast(String(err).replace(/^Error:\s*/i, ""), "error", 4500);
     }
   }
@@ -8958,8 +9024,10 @@
       renderSidebar();
 
       if (state.activeConvo === key) {
+        const shouldScroll = atBottom || msg.isOutgoing;
+        state.pinBottom = shouldScroll;
         appendMessageToTimeline(msg);
-        if (atBottom || msg.isOutgoing) {
+        if (shouldScroll) {
           scrollToBottom(false);
         } else {
           state.pendingNewInView++;
@@ -9023,7 +9091,6 @@
       renderStatus();
       renderSidebar();
       renderHeader();
-      if (state.activeConvo) renderTimeline(false);
     });
 
     window.runtime.EventsOn("om:auth", (auth) => {
@@ -9050,7 +9117,7 @@
         entries.push(`${reactor}||${ev.emoji}||${formatLocalTimestamp(new Date())}`);
       }
       msg.reactedUsers = entries.join(";");
-      renderTimeline(false);
+      patchMessageReactionsInDOM(msg);
     });
 
     window.runtime.EventsOn("om:receipt", (ev) => {
