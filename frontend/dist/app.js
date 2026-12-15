@@ -373,18 +373,27 @@
   const mdHtmlCache = new Map();
   const INLINE_MD_HINT = /[`*_~[\]:]/;
 
+  let _mentionCacheKey = "";
+  let _mentionCacheSet = null;
+
   function mentionNameSet() {
+    const contacts = state.contacts || [];
+    const rooms = state.chatrooms || [];
+    const key = `${contacts.length}:${rooms.length}`;
+    if (_mentionCacheSet && _mentionCacheKey === key) return _mentionCacheSet;
     const set = new Set();
-    for (const c of state.contacts || []) {
+    for (const c of contacts) {
       const n = (c.displayName || "").trim().toLowerCase();
       if (n) set.add(n);
     }
-    for (const r of state.chatrooms || []) {
+    for (const r of rooms) {
       for (const m of r.members || []) {
         const n = (m.displayName || "").trim().toLowerCase();
         if (n) set.add(n);
       }
     }
+    _mentionCacheKey = key;
+    _mentionCacheSet = set;
     return set;
   }
 
@@ -703,7 +712,7 @@
             <div class="attach-chip-thumb">
               ${att.thumbUrl ? `<img src="${att.thumbUrl}" alt="" />` : ICONS.file}
               ${
-                isImagePath(att.path)
+                isImagePath(att.path || att.name)
                   ? `<button type="button" class="attach-chip-edit" data-att-edit="${idx}" title="Edit image"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>`
                   : ""
               }
@@ -723,14 +732,67 @@
     strip.classList.remove("hidden");
   }
 
+  const IMAGE_CACHE_MAX = 80;
+
+  function dataUrlToBlobUrl(dataUrl) {
+    if (!dataUrl || !String(dataUrl).startsWith("data:")) return dataUrl || "";
+    try {
+      const comma = dataUrl.indexOf(",");
+      if (comma < 0) return dataUrl;
+      const meta = dataUrl.slice(5, comma);
+      const mime = meta.split(";")[0] || "application/octet-stream";
+      if (!meta.includes(";base64")) return dataUrl;
+      const bin = atob(dataUrl.slice(comma + 1));
+      const len = bin.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+      return URL.createObjectURL(new Blob([bytes], { type: mime }));
+    } catch (_) {
+      return dataUrl;
+    }
+  }
+
+  function setImageCache(key, url) {
+    if (!key) return "";
+    const stored = url ? dataUrlToBlobUrl(url) : "";
+    if (state.imageCache.has(key)) {
+      const prev = state.imageCache.get(key);
+      if (prev && prev !== stored && String(prev).startsWith("blob:")) {
+        try { URL.revokeObjectURL(prev); } catch (_) {}
+      }
+      state.imageCache.delete(key);
+    }
+    state.imageCache.set(key, stored);
+    if (state.imageCache.size > IMAGE_CACHE_MAX) {
+      const activeWp = ((state.draftConfig || state.config)?.chatWallpaper || "").trim();
+      for (const [k, v] of state.imageCache) {
+        if (state.imageCache.size <= IMAGE_CACHE_MAX) break;
+        if (k === activeWp) continue;
+        state.imageCache.delete(k);
+        if (v && String(v).startsWith("blob:")) {
+          try { URL.revokeObjectURL(v); } catch (_) {}
+        }
+      }
+    }
+    return stored;
+  }
+
+  function revokeAttachmentThumb(att) {
+    if (att && att._revokeThumb && att.thumbUrl && String(att.thumbUrl).startsWith("blob:")) {
+      try { URL.revokeObjectURL(att.thumbUrl); } catch (_) {}
+      att._revokeThumb = false;
+    }
+  }
+
   function addPendingAttachment(att) {
-    if (!att || !att.path) return;
-    if (state.pendingAttaches.some((x) => x.path === att.path)) return;
+    if (!att || (!att.path && !att._tempId)) return;
+    if (att.path && state.pendingAttaches.some((x) => x.path === att.path)) return;
     state.pendingAttaches.push(att);
     renderAttachQueue();
   }
 
   function clearPendingAttachments() {
+    for (const att of state.pendingAttaches || []) revokeAttachmentThumb(att);
     state.pendingAttaches = [];
     renderAttachQueue();
   }
@@ -755,16 +817,20 @@
 
   async function editAttachment(idx) {
     const att = state.pendingAttaches[idx];
-    if (!att || !att.path) return;
+    if (!att) return;
+    if (att.savePromise) {
+      try { await att.savePromise; } catch (_) {}
+    }
+    if (!att.path) return;
     const editor = window.OutpostImageEditor;
     if (!editor) {
       showToast("Image editor failed to load", "error");
       return;
     }
-    let dataUrl = att.thumbUrl && String(att.thumbUrl).startsWith("data:") ? att.thumbUrl : "";
+    let dataUrl = att.thumbUrl && (String(att.thumbUrl).startsWith("data:") || String(att.thumbUrl).startsWith("blob:")) ? att.thumbUrl : "";
     if (!dataUrl) {
       try {
-        dataUrl = await api().GetImageDataURL(att.path);
+        dataUrl = setImageCache(att.path, await api().GetImageDataURL(att.path));
       } catch (err) {
         showToast("Could not open that image", "error");
         return;
@@ -782,12 +848,14 @@
       const b64 = await blobToBase64(blob);
       const name = editedFileName(att.name, blob.type);
       const path = await api().SavePastedFile(name, b64);
-      const thumbUrl = await api().GetImageDataURL(path);
+      revokeAttachmentThumb(att);
+      const thumbUrl = URL.createObjectURL(blob);
       state.pendingAttaches[idx] = {
         ...att,
         path,
         name,
         thumbUrl,
+        _revokeThumb: true,
         sub: `${Math.max(1, Math.round(blob.size / 1024))} KB`,
       };
       renderAttachQueue();
@@ -2328,8 +2396,8 @@
     try {
       let dataUrl = state.imageCache.get(path);
       if (dataUrl === undefined) {
-        dataUrl = await api()?.GetImageDataURL?.(path);
-        if (dataUrl) state.imageCache.set(path, dataUrl);
+        const raw = await api()?.GetImageDataURL?.(path);
+        if (raw) dataUrl = setImageCache(path, raw);
       }
       if (token !== wallpaperReqToken || !dataUrl) return;
       stage.dataset.wpPath = path;
@@ -4270,6 +4338,7 @@
 
   async function hydrateInlineImages() {
     const imgs = document.querySelectorAll("img.img-preview[data-img-path]");
+    const toFetch = [];
     for (const img of imgs) {
       if (img.src) continue;
       const p = img.dataset.imgPath;
@@ -4278,7 +4347,7 @@
         if (state.pinBottom) scrollToBottom(false);
       };
       const onImgFail = () => {
-        state.imageCache.set(p, "");
+        setImageCache(p, "");
         img.closest(".img-preview-wrap")?.remove();
       };
       if (state.imageCache.has(p)) {
@@ -4293,21 +4362,34 @@
         }
         continue;
       }
-      try {
-        const url = await api().GetImageDataURL(p);
-        if (!url) {
-          onImgFail();
-          continue;
-        }
-        state.imageCache.set(p, url);
-        img.onload = pinAfterLoad;
-        img.onerror = onImgFail;
-        img.src = url;
-        pinAfterLoad();
-      } catch (_) {
-        onImgFail();
-      }
+      toFetch.push({ img, p, pinAfterLoad, onImgFail });
     }
+    // Fetch uncached timeline images with bounded concurrency instead of serially
+    const CONCURRENCY = 4;
+    let fetchCursor = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, toFetch.length) }, async () => {
+      while (fetchCursor < toFetch.length) {
+        const { img, p, pinAfterLoad, onImgFail } = toFetch[fetchCursor++];
+        try {
+          let url = state.imageCache.get(p);
+          if (url === undefined) {
+            const raw = await api().GetImageDataURL(p);
+            url = raw ? setImageCache(p, raw) : setImageCache(p, "");
+          }
+          if (!url) {
+            onImgFail();
+            continue;
+          }
+          img.onload = pinAfterLoad;
+          img.onerror = onImgFail;
+          img.src = url;
+          pinAfterLoad();
+        } catch (_) {
+          onImgFail();
+        }
+      }
+    });
+    await Promise.all(workers);
     hydrateMarkdownPreviews();
   }
 
@@ -7441,6 +7523,10 @@
         let captionSent = false;
         for (let i = 0; i < queue.length; i++) {
           const att = queue[i];
+          if (att.savePromise) {
+            try { await att.savePromise; } catch (_) {}
+          }
+          if (!att.path) continue;
           if (total > 1) {
             showToast(`Sending ${i + 1}/${total}: ${att.name}…`, "", 2000);
           }
@@ -7448,7 +7534,8 @@
           const ok = await executeSend("file", caption, att.path);
           if (ok) {
             if (caption) captionSent = true;
-            state.pendingAttaches = state.pendingAttaches.filter((x) => x.path !== att.path);
+            revokeAttachmentThumb(att);
+            state.pendingAttaches = state.pendingAttaches.filter((x) => x !== att && x.path !== att.path);
             renderAttachQueue();
           }
         }
@@ -7484,6 +7571,7 @@
       if (!rm) return;
       const idx = Number(rm.dataset.attRm);
       if (!isNaN(idx)) {
+        revokeAttachmentThumb(state.pendingAttaches[idx]);
         state.pendingAttaches.splice(idx, 1);
         renderAttachQueue();
       }
@@ -7503,7 +7591,7 @@
           const name = path.split(/[\\/]/).pop() || path;
           let thumbUrl = "";
           if (isImagePath(path)) {
-            try { thumbUrl = await api().GetImageDataURL(path); } catch (_) {}
+            try { thumbUrl = setImageCache(path, await api().GetImageDataURL(path)); } catch (_) {}
           }
           addPendingAttachment({ path, name, thumbUrl, sub: "File" });
         }
@@ -7512,31 +7600,41 @@
       }
     };
 
-    // Clipboard paste support for multiple images & files (Ctrl+V)
+    // Clipboard paste support for multiple images & files (Ctrl+V).
+    // Queue immediately with a lightweight blob: preview URL so pasting feels instant,
+    // then persist to disk asynchronously without putting multi-MB base64 into the DOM.
     const handleClipboardFile = (file) => {
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const dataUrl = String(reader.result || "");
-        const comma = dataUrl.indexOf(",");
-        if (comma < 0) return;
-        const b64 = dataUrl.slice(comma + 1);
-        const fname = file.name || `clipboard_${Date.now()}.${(file.type.split("/")[1] || "png").replace("jpeg", "jpg")}`;
+      const fname = file.name || `clipboard_${Date.now()}.${(file.type.split("/")[1] || "png").replace("jpeg", "jpg")}`;
+      const isImg = Boolean(file.type && file.type.startsWith("image/"));
+      const kb = Math.max(1, Math.round((file.size || 0) / 1024));
+      const thumbUrl = isImg ? URL.createObjectURL(file) : "";
+      const att = {
+        _tempId: `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        path: "",
+        name: fname,
+        thumbUrl,
+        _revokeThumb: Boolean(thumbUrl),
+        sub: `${kb} KB · Saving…`,
+        savePromise: null,
+      };
+      addPendingAttachment(att);
+      att.savePromise = (async () => {
         try {
+          const b64 = await blobToBase64(file);
           const savedPath = await api().SavePastedFile(fname, b64);
-          const kb = Math.max(1, Math.round((file.size || 0) / 1024));
-          addPendingAttachment({
-            path: savedPath,
-            name: fname,
-            thumbUrl: file.type.startsWith("image/") ? dataUrl : "",
-            sub: `${kb} KB`,
-          });
-          showToast(`Added ${fname} (${state.pendingAttaches.length} queued)`, "success", 1800);
+          att.path = savedPath;
+          att.sub = `${kb} KB`;
+          att.savePromise = null;
+          renderAttachQueue();
         } catch (err) {
+          att.savePromise = null;
+          revokeAttachmentThumb(att);
+          state.pendingAttaches = state.pendingAttaches.filter((x) => x !== att);
+          renderAttachQueue();
           showToast("Paste failed: " + String(err).replace(/^Error:\s*/i, ""), "error");
         }
-      };
-      reader.readAsDataURL(file);
+      })();
     };
 
     // Clipboard paste anywhere while a chat is open (Ctrl+V images & files)
