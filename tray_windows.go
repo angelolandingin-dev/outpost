@@ -1239,7 +1239,13 @@ func syncShortcutAUMIDs(aumid string) {
 		)
 		pinnedDir := filepath.Join(appData, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar")
 		if matches, err := filepath.Glob(filepath.Join(pinnedDir, "Outpost*.lnk")); err == nil {
-			paths = append(paths, matches...)
+			for _, m := range matches {
+				base := strings.ToLower(filepath.Base(m))
+				if strings.HasPrefix(base, "outpost phoenix") {
+					continue
+				}
+				paths = append(paths, m)
+			}
 		}
 	}
 	if userProfile != "" {
