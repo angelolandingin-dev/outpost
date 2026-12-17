@@ -2102,6 +2102,7 @@ body.resizing-panels * {
   scrollbar-gutter: stable;
   padding: 18px 24px 40px;
   user-select: text;
+  isolation: isolate;
 }
 
 .timeline-inner {
@@ -2963,6 +2964,7 @@ html[data-style="thread"] .msg-group:hover {
   position: absolute;
   bottom: 14px;
   right: 24px;
+  z-index: 15;
   display: inline-flex;
   align-items: center;
   gap: 6px;
