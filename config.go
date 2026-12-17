@@ -7,122 +7,123 @@ import (
 )
 
 type AppConfig struct {
-	ServerHost       string   `json:"serverHost"`
-	ServerPort       int      `json:"serverPort"`
-	Username         string   `json:"username"`
-	SavedPassword    string   `json:"savedPassword"`
-	RememberLogin    bool     `json:"rememberLogin"`
-	ProfileDir       string   `json:"profileDir"`
-	Theme            string   `json:"theme"`
-	Accent           string   `json:"accent"`
-	BgColor          string   `json:"bgColor"`
-	OutgoingColor    string   `json:"outgoingColor"`
-	ChatPattern      string   `json:"chatPattern"`
+	ServerHost               string   `json:"serverHost"`
+	ServerPort               int      `json:"serverPort"`
+	Username                 string   `json:"username"`
+	UserID                   int64    `json:"userId,omitempty"`
+	SavedPassword            string   `json:"savedPassword"`
+	RememberLogin            bool     `json:"rememberLogin"`
+	ProfileDir               string   `json:"profileDir"`
+	Theme                    string   `json:"theme"`
+	Accent                   string   `json:"accent"`
+	BgColor                  string   `json:"bgColor"`
+	OutgoingColor            string   `json:"outgoingColor"`
+	ChatPattern              string   `json:"chatPattern"`
 	ChatWallpaper            string   `json:"chatWallpaper"`
 	WallpaperDim             int      `json:"wallpaperDim"`
 	WallpaperMatchSaturation int      `json:"wallpaperMatchSaturation"`
 	WallpaperMatchBrightness int      `json:"wallpaperMatchBrightness"`
 	AutoThemeFromWallpaper   bool     `json:"autoThemeFromWallpaper"`
-	FontFamily       string   `json:"fontFamily"`
-	ChatStyle        string   `json:"chatStyle"`
-	Density          string   `json:"density"`
-	FontSize         int      `json:"fontSize"`
-	UIScale          int      `json:"uiScale"`
-	BubbleRadius     int      `json:"bubbleRadius"`
-	SidebarWidth     int      `json:"sidebarWidth"`
-	MessageMaxWidth  int      `json:"messageMaxWidth"`
-	ShowAvatars      bool     `json:"showAvatars"`
-	Use24Hour        bool     `json:"use24Hour"`
-	CustomCSS        string   `json:"customCss"`
-	AlwaysOnTop          bool     `json:"alwaysOnTop"`
-	CloseToTray          bool     `json:"closeToTray"`
-	AutoStart            bool     `json:"autoStart"`
-	DesktopNotifications bool     `json:"desktopNotifications"`
-	NotificationPreview  bool     `json:"notificationPreview"`
-	DoNotDisturb         bool     `json:"doNotDisturb"`
-	FlashTaskbar         bool     `json:"flashTaskbar"`
-	PeopleOnlineOnly     bool     `json:"peopleOnlineOnly"`
-	SoundEnabled         bool     `json:"soundEnabled"`
-	SoundPreset          string   `json:"soundPreset"`
-	SoundVolume          int      `json:"soundVolume"`
-	BuzzSound            string   `json:"buzzSound"`
-	BuzzAnimEnabled      bool     `json:"buzzAnimEnabled"`
-	BuzzAnimStyle        string   `json:"buzzAnimStyle"`
-	BuzzBringToFront     bool     `json:"buzzBringToFront"`
-	ShowInlineImages     bool     `json:"showInlineImages"`
-	RenderMarkdown       bool     `json:"renderMarkdown"`
-	EnterToSend          bool     `json:"enterToSend"`
-	SendReadReceipts     bool     `json:"sendReadReceipts"`
-	SendTyping           bool     `json:"sendTyping"`
-	AlertTypes       []string `json:"alertTypes"`
-	StarredKeys      []string `json:"starredKeys"`
-	PinnedConvos     []string `json:"pinnedConvos"`
-	LeftRooms        []string `json:"leftRooms,omitempty"`
-	MutedConvos      []string `json:"mutedConvos"`
-	RecentConvos     []string `json:"recentConvos"`
-	QuickEmojis        []string `json:"quickEmojis"`
-	AutoCheckUpdates   bool     `json:"autoCheckUpdates"`
-	IncludePrereleases bool     `json:"includePrereleases"`
-	PersonalMessage    string   `json:"personalMessage"`
+	FontFamily               string   `json:"fontFamily"`
+	ChatStyle                string   `json:"chatStyle"`
+	Density                  string   `json:"density"`
+	FontSize                 int      `json:"fontSize"`
+	UIScale                  int      `json:"uiScale"`
+	BubbleRadius             int      `json:"bubbleRadius"`
+	SidebarWidth             int      `json:"sidebarWidth"`
+	MessageMaxWidth          int      `json:"messageMaxWidth"`
+	ShowAvatars              bool     `json:"showAvatars"`
+	Use24Hour                bool     `json:"use24Hour"`
+	CustomCSS                string   `json:"customCss"`
+	AlwaysOnTop              bool     `json:"alwaysOnTop"`
+	CloseToTray              bool     `json:"closeToTray"`
+	AutoStart                bool     `json:"autoStart"`
+	DesktopNotifications     bool     `json:"desktopNotifications"`
+	NotificationPreview      bool     `json:"notificationPreview"`
+	DoNotDisturb             bool     `json:"doNotDisturb"`
+	FlashTaskbar             bool     `json:"flashTaskbar"`
+	PeopleOnlineOnly         bool     `json:"peopleOnlineOnly"`
+	SoundEnabled             bool     `json:"soundEnabled"`
+	SoundPreset              string   `json:"soundPreset"`
+	SoundVolume              int      `json:"soundVolume"`
+	BuzzSound                string   `json:"buzzSound"`
+	BuzzAnimEnabled          bool     `json:"buzzAnimEnabled"`
+	BuzzAnimStyle            string   `json:"buzzAnimStyle"`
+	BuzzBringToFront         bool     `json:"buzzBringToFront"`
+	ShowInlineImages         bool     `json:"showInlineImages"`
+	RenderMarkdown           bool     `json:"renderMarkdown"`
+	EnterToSend              bool     `json:"enterToSend"`
+	SendReadReceipts         bool     `json:"sendReadReceipts"`
+	SendTyping               bool     `json:"sendTyping"`
+	AlertTypes               []string `json:"alertTypes"`
+	StarredKeys              []string `json:"starredKeys"`
+	PinnedConvos             []string `json:"pinnedConvos"`
+	LeftRooms                []string `json:"leftRooms,omitempty"`
+	MutedConvos              []string `json:"mutedConvos"`
+	RecentConvos             []string `json:"recentConvos"`
+	QuickEmojis              []string `json:"quickEmojis"`
+	AutoCheckUpdates         bool     `json:"autoCheckUpdates"`
+	IncludePrereleases       bool     `json:"includePrereleases"`
+	PersonalMessage          string   `json:"personalMessage"`
 }
 
 func defaultConfig() AppConfig {
 	return AppConfig{
-		ServerHost:       "100.110.197.61",
-		ServerPort:       14121,
-		Username:         "",
-		SavedPassword:    "",
-		RememberLogin:    true,
-		ProfileDir:       "",
-		Theme:            "obsidian",
-		Accent:           "#638cff",
-		BgColor:          "",
-		OutgoingColor:    "",
-		ChatPattern:      "none",
+		ServerHost:               "100.110.197.61",
+		ServerPort:               14121,
+		Username:                 "",
+		SavedPassword:            "",
+		RememberLogin:            true,
+		ProfileDir:               "",
+		Theme:                    "obsidian",
+		Accent:                   "#638cff",
+		BgColor:                  "",
+		OutgoingColor:            "",
+		ChatPattern:              "none",
 		ChatWallpaper:            "",
 		WallpaperDim:             55,
 		WallpaperMatchSaturation: 35,
 		WallpaperMatchBrightness: 12,
 		AutoThemeFromWallpaper:   false,
-		FontFamily:       "system",
-		ChatStyle:        "bubbles",
-		Density:          "comfortable",
-		FontSize:         14,
-		UIScale:          100,
-		BubbleRadius:     15,
-		SidebarWidth:         292,
-		MessageMaxWidth:      86,
-		ShowAvatars:          true,
-		Use24Hour:            false,
-		CustomCSS:            "",
-		AlwaysOnTop:          false,
-		CloseToTray:          true,
-		DesktopNotifications: true,
-		NotificationPreview:  true,
-		DoNotDisturb:         false,
-		FlashTaskbar:         true,
-		PeopleOnlineOnly:     true,
-		SoundEnabled:         true,
-		SoundPreset:          "chime",
-		SoundVolume:          75,
-		BuzzSound:            "thunder",
-		BuzzAnimEnabled:      true,
-		BuzzAnimStyle:        "thunder",
-		BuzzBringToFront:     true,
-		ShowInlineImages:     true,
-		RenderMarkdown:       true,
-		EnterToSend:          true,
-		SendReadReceipts:     true,
-		SendTyping:           true,
-		AlertTypes:       []string{},
-		StarredKeys:      []string{},
-		PinnedConvos:     []string{},
-		LeftRooms:        []string{},
-		MutedConvos:      []string{},
-		RecentConvos:     []string{},
-		QuickEmojis:        []string{"❤️", "😂", "👍", "😮", "😢", "🔥", "🙏"},
-		AutoCheckUpdates:   true,
-		IncludePrereleases: false,
+		FontFamily:               "system",
+		ChatStyle:                "bubbles",
+		Density:                  "comfortable",
+		FontSize:                 14,
+		UIScale:                  100,
+		BubbleRadius:             15,
+		SidebarWidth:             292,
+		MessageMaxWidth:          86,
+		ShowAvatars:              true,
+		Use24Hour:                false,
+		CustomCSS:                "",
+		AlwaysOnTop:              false,
+		CloseToTray:              true,
+		DesktopNotifications:     true,
+		NotificationPreview:      true,
+		DoNotDisturb:             false,
+		FlashTaskbar:             true,
+		PeopleOnlineOnly:         true,
+		SoundEnabled:             true,
+		SoundPreset:              "chime",
+		SoundVolume:              75,
+		BuzzSound:                "thunder",
+		BuzzAnimEnabled:          true,
+		BuzzAnimStyle:            "thunder",
+		BuzzBringToFront:         true,
+		ShowInlineImages:         true,
+		RenderMarkdown:           true,
+		EnterToSend:              true,
+		SendReadReceipts:         true,
+		SendTyping:               true,
+		AlertTypes:               []string{},
+		StarredKeys:              []string{},
+		PinnedConvos:             []string{},
+		LeftRooms:                []string{},
+		MutedConvos:              []string{},
+		RecentConvos:             []string{},
+		QuickEmojis:              []string{"❤️", "😂", "👍", "😮", "😢", "🔥", "🙏"},
+		AutoCheckUpdates:         true,
+		IncludePrereleases:       false,
 	}
 }
 

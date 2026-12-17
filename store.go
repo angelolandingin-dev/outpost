@@ -50,13 +50,13 @@ type ChatroomMember struct {
 }
 
 type Chatroom struct {
-	ChatroomID int64            `json:"chatroomId"`
-	Key        string           `json:"key"`
-	NewKey     string           `json:"newKey"`
-	Name       string           `json:"name"`
-	PinMessage string           `json:"pinMessage"`
-	PhotoKey   string           `json:"photoKey,omitempty"`
-	AvatarURL  string           `json:"avatarUrl"`
+	ChatroomID     int64            `json:"chatroomId"`
+	Key            string           `json:"key"`
+	NewKey         string           `json:"newKey"`
+	Name           string           `json:"name"`
+	PinMessage     string           `json:"pinMessage"`
+	PhotoKey       string           `json:"photoKey,omitempty"`
+	AvatarURL      string           `json:"avatarUrl"`
 	AdminOnly      bool             `json:"adminOnly"`
 	AllowLeave     bool             `json:"allowLeave"`
 	Notification   bool             `json:"chatroomNotification"`
@@ -64,7 +64,7 @@ type Chatroom struct {
 	IsRemoteServer bool             `json:"isRemoteServer"`
 	RemoteServerID int64            `json:"remoteServerId"`
 	IsActive       bool             `json:"isActive"`
-	Members    []ChatroomMember `json:"members"`
+	Members        []ChatroomMember `json:"members"`
 }
 
 type PresetMessage struct {
@@ -906,7 +906,7 @@ func resolveProfileDir(preferred string) string {
 }
 
 func resolveSharedFilesDir(profileDir, subFolder, fallbackSub string) string {
-	prof := ensureOMProfileDir(profileDir, "")
+	prof := ensureOMProfileDir(profileDir)
 	if prof != "" {
 		if info, err := os.Stat(prof); err == nil && info.IsDir() {
 			dir := filepath.Join(prof, subFolder)

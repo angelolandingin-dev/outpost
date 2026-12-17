@@ -80,6 +80,7 @@ type App struct {
 	sentReadIDs        map[string]bool
 	lastPassword       string
 	reconnecting       bool
+	loginGen           uint64
 	profilesSynced     bool
 	photoDlMu          sync.Mutex
 	pendingPhotoUIDs   map[int64]bool
@@ -733,14 +734,11 @@ func (a *App) applyLocalStars(msgs []Message) {
 func (a *App) loadLocalHistory() {
 	a.mu.RLock()
 	preferred := a.config.ProfileDir
-	username := a.auth.Username
-	if username == "" {
-		username = a.config.Username
-	}
+	userID := a.config.UserID
 	monthCount := a.monthsToLoad
 	a.mu.RUnlock()
 
-	profileDir := ensureOMProfileDir(preferred, username)
+	profileDir := resolveStartupProfileDir(preferred, userID)
 	var meta *MetadataCache
 	var allMonths, loadedMonths []string
 	var msgs []Message
@@ -783,6 +781,8 @@ func (a *App) Login(host string, port int, username, password string, remember b
 
 	// Close any existing XMPP session first
 	a.mu.Lock()
+	a.loginGen++
+	loginGen := a.loginGen
 	old := a.xmpp
 	a.xmpp = nil
 	a.livePresenceByUID = make(map[int64]XMPPPresenceEvent)
@@ -805,13 +805,8 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	if old != nil {
 		old.Close()
 	}
-	if initProfileDir == "" || !strings.EqualFold(prevUsername, username) {
-		if resolved := ensureOMProfileDir(preferredProfileDir, username); resolved != "" {
-			initProfileDir = resolved
-		}
-	}
 
-	client, err := DialAndLoginXMPP(XMPPCredentials{
+	client, err := dialAndLoginXMPP(XMPPCredentials{
 		Host:       host,
 		Port:       port,
 		Username:   username,
@@ -834,15 +829,19 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		OnTyping:           a.handleXMPPTyping,
 		OnReceipt:          a.handleXMPPReceipt,
 		OnProfileZip:       a.handleProfileZip,
-	OnRoomProfileZip:   a.handleRoomProfileZip,
-	OnRoomPhotoKey:     a.handleRoomPhotoKey,
-	OnRoomListSync:     a.handleRoomListSync,
-	OnRoomConfig:       a.handleRoomConfig,
-	OnReadSync:         a.handleXMPPReadSync,
+		OnRoomProfileZip:   a.handleRoomProfileZip,
+		OnRoomPhotoKey:     a.handleRoomPhotoKey,
+		OnRoomListSync:     a.handleRoomListSync,
+		OnRoomConfig:       a.handleRoomConfig,
+		OnReadSync:         a.handleXMPPReadSync,
 		OnDisconnected:     a.handleXMPPDisconnect,
 	})
 	if err != nil {
 		a.mu.Lock()
+		if loginGen != a.loginGen {
+			a.mu.Unlock()
+			return BootstrapData{}, err
+		}
 		a.auth = AuthState{
 			Authenticated: false,
 			Host:          host,
@@ -863,15 +862,30 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		return a.GetBootstrap(), err
 	}
 
+	accountUserID := client.AccountUserID()
+	serverDisplayName := client.SelfDisplayName()
+	a.mu.RLock()
+	preferredProfileDir = a.config.ProfileDir
+	a.mu.RUnlock()
+	profileDir := resolveLoginProfileDir(preferredProfileDir, accountUserID)
+
 	nowStr := time.Now().Format("15:04:05")
 	a.mu.Lock()
+	if loginGen != a.loginGen {
+		a.mu.Unlock()
+		client.Close()
+		return BootstrapData{}, fmt.Errorf("login superseded")
+	}
+	prevProfileDir := a.profileDir
 	a.xmpp = client
+	client.profileDir = profileDir
 	a.lastPassword = password
 	a.reconnecting = false
 	a.profilesSynced = false
 	a.config.ServerHost = host
 	a.config.ServerPort = port
 	a.config.Username = username
+	a.config.UserID = accountUserID
 	a.config.RememberLogin = remember
 	if remember {
 		a.config.SavedPassword = password
@@ -879,7 +893,9 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		a.config.SavedPassword = ""
 	}
 	displayName := initDisplayName
-	if a.meta != nil && a.meta.SelfName != "" {
+	if serverDisplayName != "" {
+		displayName = serverDisplayName
+	} else if a.meta != nil && a.meta.SelfName != "" {
 		displayName = a.meta.SelfName
 	}
 
@@ -897,23 +913,20 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	a.status.Error = ""
 	a.status.LastSync = nowStr
 	a.status.SelfName = displayName
+	a.status.ProfileDir = profileDir
+	if a.meta != nil && serverDisplayName != "" {
+		a.meta.SelfName = serverDisplayName
+	}
 	if a.status.MyStatus == "" {
 		a.status.MyStatus = "Online"
 	}
 	a.status.PersonalMessage = a.config.PersonalMessage
 	a.status.ServerAddr = fmt.Sprintf("%s:%d", host, port)
-	needHistoryReload := len(a.messages) == 0 || a.profileDir == "" || !strings.EqualFold(prevUsername, username)
+	needHistoryReload := len(a.messages) == 0 || prevProfileDir == "" || !strings.EqualFold(prevProfileDir, profileDir) || !strings.EqualFold(prevUsername, username)
 	monthCount := a.monthsToLoad
-	cfgCopy := a.config
-	authCopy := a.auth
-	statusCopy := a.status
 	a.mu.Unlock()
 
 	if needHistoryReload {
-		profileDir := initProfileDir
-		if profileDir == "" {
-			profileDir = ensureOMProfileDir(cfgCopy.ProfileDir, username)
-		}
 		var diskMeta *MetadataCache
 		var allMonths, loadedMonths []string
 		var diskMsgs []Message
@@ -1013,25 +1026,41 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		a.loadedMonths = loadedMonths
 		mergeSeenReaders(profileDir, diskMsgs)
 		a.messages = diskMsgs
-		if diskMeta.SelfName != "" {
+		if serverDisplayName != "" {
+			a.status.SelfName = serverDisplayName
+			a.auth.DisplayName = serverDisplayName
+			a.meta.SelfName = serverDisplayName
+		} else if diskMeta.SelfName != "" {
+			displayName = diskMeta.SelfName
 			a.status.SelfName = diskMeta.SelfName
 			if a.auth.DisplayName == "" || strings.EqualFold(a.auth.DisplayName, username) {
 				a.auth.DisplayName = diskMeta.SelfName
 			}
-			if a.xmpp != nil {
-				a.xmpp.SetSelfName(diskMeta.SelfName)
-			}
+			a.meta.SelfName = diskMeta.SelfName
 		}
 		if len(allMonths) > 0 {
 			a.status.ActiveTable = allMonths[0]
 		}
 		a.status.MessageCount = len(diskMsgs)
-		authCopy = a.auth
-		statusCopy = a.status
 		a.mu.Unlock()
 	}
 
+	if displayName != "" {
+		client.SetSelfName(displayName)
+	}
+	if profileDir != "" {
+		if v := client.ServerVersion(); v != "" {
+			upsertOMDBSetting(profileDir, "ServerVersion", v)
+		}
+	}
+	a.mu.RLock()
+	cfgCopy := a.config
+	authCopy := a.auth
+	statusCopy := a.status
+	a.mu.RUnlock()
+
 	_ = saveConfigFile(cfgCopy)
+	client.Start()
 	if strings.TrimSpace(cfgCopy.PersonalMessage) != "" {
 		presType, show := presenceArgsForStatus(statusCopy.MyStatus)
 		_ = client.SendPresence(presType, show, strings.TrimSpace(cfgCopy.PersonalMessage))
@@ -1070,6 +1099,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 
 func (a *App) Logout() BootstrapData {
 	a.mu.Lock()
+	a.loginGen++
 	client := a.xmpp
 	a.xmpp = nil
 	a.lastPassword = ""
@@ -1611,7 +1641,7 @@ func (a *App) handleXMPPAckRequest(ev XMPPAckEvent) {
 
 	if changed && a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
-			"messageId":     ev.MessageID,
+			"messageId":       ev.MessageID,
 			"acknowledgement": true,
 		})
 	}
@@ -1651,7 +1681,7 @@ func (a *App) AcknowledgeMessage(req AckRequest) (SendResult, error) {
 		a.mu.Unlock()
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "om:ack", map[string]any{
-				"messageId":     req.MessageID,
+				"messageId":       req.MessageID,
 				"acknowledgement": true,
 			})
 		}
@@ -5202,6 +5232,7 @@ func (a *App) SaveConfig(cfg AppConfig) (AppConfig, error) {
 	cfg.ServerHost = a.config.ServerHost
 	cfg.ServerPort = a.config.ServerPort
 	cfg.Username = a.config.Username
+	cfg.UserID = a.config.UserID
 	cfg.SavedPassword = a.config.SavedPassword
 	cfg.RememberLogin = a.config.RememberLogin
 	if cfg.StarredKeys == nil {

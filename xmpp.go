@@ -217,6 +217,9 @@ type XMPPClient struct {
 	profileDir string
 	cb         XMPPCallbacks
 
+	startOnce           sync.Once
+	selfDisplayName     string
+	accountUserID       int64
 	serverVersion       string
 	saveLogOnServer     bool
 	displayMobileOnline bool
@@ -245,25 +248,25 @@ type XMPPClient struct {
 }
 
 type pendingIncomingFile struct {
-	SID               string
-	Hash              string
-	FromJID           string
-	FileName          string
-	FileDescription   string
-	Size              int64
-	MessageID         string
-	ReplyMessageID    string
-	DT                string
-	IsRoom            bool
-	ChatroomKey       string
-	NeedAck           bool
-	IsDownloadProfile bool
+	SID                   string
+	Hash                  string
+	FromJID               string
+	FileName              string
+	FileDescription       string
+	Size                  int64
+	MessageID             string
+	ReplyMessageID        string
+	DT                    string
+	IsRoom                bool
+	ChatroomKey           string
+	NeedAck               bool
+	IsDownloadProfile     bool
 	IsDownloadRoomProfile bool
-	IsOffline         bool
-	SessionID         string
-	EncKey            string
-	EncFileSize       int64
-	CreatedAt         time.Time
+	IsOffline             bool
+	SessionID             string
+	EncKey                string
+	EncFileSize           int64
+	CreatedAt             time.Time
 }
 
 var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
@@ -460,6 +463,18 @@ func (c *XMPPClient) sendRaw(s string) error {
 }
 
 func DialAndLoginXMPP(creds XMPPCredentials, cb XMPPCallbacks) (*XMPPClient, error) {
+	c, err := dialAndLoginXMPP(creds, cb)
+	if err != nil {
+		return nil, err
+	}
+	c.Start()
+	return c, nil
+}
+
+// dialAndLoginXMPP completes authentication without starting background loops.
+// Login uses this so it can select the server user's profile directory and
+// install display identity before any stanza callbacks run.
+func dialAndLoginXMPP(creds XMPPCredentials, cb XMPPCallbacks) (*XMPPClient, error) {
 	host := strings.TrimSpace(creds.Host)
 	if host == "" {
 		return nil, errors.New("server host is required")
@@ -505,11 +520,15 @@ func DialAndLoginXMPP(creds XMPPCredentials, cb XMPPCallbacks) (*XMPPClient, err
 		return nil, err
 	}
 
-	go c.keepaliveLoop()
-	go c.readLoop()
-	go c.discoverStreamHost()
-
 	return c, nil
+}
+
+func (c *XMPPClient) Start() {
+	c.startOnce.Do(func() {
+		go c.keepaliveLoop()
+		go c.readLoop()
+		go c.discoverStreamHost()
+	})
 }
 
 func (c *XMPPClient) openStream() error {
@@ -580,11 +599,7 @@ func (c *XMPPClient) handshake(user, password string) error {
 			continue
 		}
 		if se.Name.Local == "success" {
-			var succ struct {
-				Text string `xml:",chardata"`
-			}
-			_ = dec.DecodeElement(&succ, &se)
-			c.applyLoginSettings(strings.TrimSpace(succ.Text))
+			c.applyLoginSettings(extractSuccessDetail(dec, se))
 			break
 		}
 		if se.Name.Local == "failure" {
@@ -696,6 +711,40 @@ func (c *XMPPClient) RequestReadMessages(rmtype string, ids []string, ackUID int
 	return c.sendRaw(stanza)
 }
 
+func extractSuccessDetail(dec *xml.Decoder, se xml.StartElement) string {
+	var succ struct {
+		Detail string `xml:"Detail,attr"`
+		Text   string `xml:",chardata"`
+	}
+	_ = dec.DecodeElement(&succ, &se)
+	if d := strings.TrimSpace(succ.Detail); d != "" {
+		return d
+	}
+	return strings.TrimSpace(succ.Text)
+}
+
+func unescapeDetailField(s string) string {
+	s = strings.ReplaceAll(s, ">K>", "^")
+	s = strings.ReplaceAll(s, ">P>", "|")
+	return s
+}
+
+func (c *XMPPClient) SelfDisplayName() string {
+	return strings.TrimSpace(c.selfDisplayName)
+}
+
+func (c *XMPPClient) AccountUserID() int64 {
+	if c.accountUserID > 0 {
+		return c.accountUserID
+	}
+	id, _ := strconv.ParseInt(jidLocalPart(bareJID(c.myJID)), 10, 64)
+	return id
+}
+
+func (c *XMPPClient) ServerVersion() string {
+	return strings.TrimSpace(c.serverVersion)
+}
+
 // applyLoginSettings parses the SASL success settings string (official
 // frmMain.UserAuthenticated, '^'-separated fields).
 func (c *XMPPClient) applyLoginSettings(details string) {
@@ -709,17 +758,23 @@ func (c *XMPPClient) applyLoginSettings(details string) {
 		}
 		return ""
 	}
+	if id, err := strconv.ParseInt(strings.TrimSpace(at(1)), 10, 64); err == nil && id > 0 {
+		c.accountUserID = id
+	}
+	if dn := strings.TrimSpace(unescapeDetailField(at(4))); dn != "" {
+		c.selfDisplayName = dn
+		c.selfName = dn
+	}
 	c.displayMobileOnline = at(22) == "1"
 	if v := strings.TrimSpace(at(26)); v != "" {
 		c.serverVersion = v
-		upsertOMDBSetting(c.profileDir, "ServerVersion", v)
 	}
 	c.saveLogOnServer = at(31) == "1"
 	c.ipRangeEnabled = at(36) == "1"
 	if n, err := strconv.ParseInt(strings.TrimSpace(at(37)), 10, 64); err == nil {
 		c.networkID = n
 	}
-	logFileRxLine("LOGINSETTINGS ver=%q saveLog=%v ipRange=%v displayMobile=%v nid=%d fields=%d", c.serverVersion, c.saveLogOnServer, c.ipRangeEnabled, c.displayMobileOnline, c.networkID, len(f))
+	logFileRxLine("LOGINSETTINGS ver=%q uid=%d display=%q saveLog=%v ipRange=%v displayMobile=%v nid=%d fields=%d", c.serverVersion, c.accountUserID, c.selfDisplayName, c.saveLogOnServer, c.ipRangeEnabled, c.displayMobileOnline, c.networkID, len(f))
 }
 
 // AboveVersion mirrors official IsLatestServer (strict >, empty current = false).
@@ -913,37 +968,37 @@ func (c *XMPPClient) keepaliveLoop() {
 }
 
 type rawIQ struct {
-	Type                string    `xml:"type,attr"`
-	ID                  string    `xml:"id,attr"`
-	From                string    `xml:"from,attr"`
-	To                  string    `xml:"to,attr"`
-	Hash                string    `xml:"hash,attr"`
-	MessageID           string    `xml:"messageid,attr"`
-	ReplyMessageID      string    `xml:"replymessageid,attr"`
-	RID                 string    `xml:"rid,attr"`
-	DT                  string    `xml:"dt,attr"`
-	Chatroom            string    `xml:"chatroom,attr"`
-	ChatroomKey         string    `xml:"chatroomkey,attr"`
-	FDescription        string    `xml:"fdescription,attr"`
-	Ack                 string    `xml:"ack,attr"`
-	Silent              string    `xml:"silent,attr"`
-	SyncLog             string    `xml:"synclog,attr"`
-	UploadProfile       string    `xml:"uploadprofile,attr"`
-	UploadRoomProfile   string    `xml:"uploadroomprofile,attr"`
-	DownloadProfile     string    `xml:"downloadprofile,attr"`
-	DownloadRoomProfile string    `xml:"downloadroomprofile,attr"`
-	Offline             string    `xml:"offline,attr"`
-	SessionID           string    `xml:"sid,attr"`
-	Enc                 string    `xml:"enc,attr"`
-	EncKey              string    `xml:"enckey,attr"`
-	EncFileSize         int64     `xml:"encfilesize,attr"`
+	Type                string     `xml:"type,attr"`
+	ID                  string     `xml:"id,attr"`
+	From                string     `xml:"from,attr"`
+	To                  string     `xml:"to,attr"`
+	Hash                string     `xml:"hash,attr"`
+	MessageID           string     `xml:"messageid,attr"`
+	ReplyMessageID      string     `xml:"replymessageid,attr"`
+	RID                 string     `xml:"rid,attr"`
+	DT                  string     `xml:"dt,attr"`
+	Chatroom            string     `xml:"chatroom,attr"`
+	ChatroomKey         string     `xml:"chatroomkey,attr"`
+	FDescription        string     `xml:"fdescription,attr"`
+	Ack                 string     `xml:"ack,attr"`
+	Silent              string     `xml:"silent,attr"`
+	SyncLog             string     `xml:"synclog,attr"`
+	UploadProfile       string     `xml:"uploadprofile,attr"`
+	UploadRoomProfile   string     `xml:"uploadroomprofile,attr"`
+	DownloadProfile     string     `xml:"downloadprofile,attr"`
+	DownloadRoomProfile string     `xml:"downloadroomprofile,attr"`
+	Offline             string     `xml:"offline,attr"`
+	SessionID           string     `xml:"sid,attr"`
+	Enc                 string     `xml:"enc,attr"`
+	EncKey              string     `xml:"enckey,attr"`
+	EncFileSize         int64      `xml:"encfilesize,attr"`
 	Attrs               []xml.Attr `xml:",any,attr"`
-	Bind                *rawBind  `xml:"bind"`
-	Query               *rawQuery `xml:"query"`
-	SI                  *rawSI    `xml:"si"`
-	VCard               *rawVCard `xml:"vCard"`
-	Ping                *struct{} `xml:"ping"`
-	InnerXML            string    `xml:",innerxml"`
+	Bind                *rawBind   `xml:"bind"`
+	Query               *rawQuery  `xml:"query"`
+	SI                  *rawSI     `xml:"si"`
+	VCard               *rawVCard  `xml:"vCard"`
+	Ping                *struct{}  `xml:"ping"`
+	InnerXML            string     `xml:",innerxml"`
 }
 
 type rawVCard struct {
@@ -1036,12 +1091,12 @@ type rawStreamHostUsed struct {
 }
 
 type rawRosterItem struct {
-	JID             string `xml:"jid,attr"`
-	Name            string `xml:"name,attr"`
-	Email           string `xml:"email,attr"`
-	Status          string `xml:"status,attr"`
-	PersonalMessage string `xml:"personalmessage,attr"`
-	PMsg            string `xml:"pmsg,attr"`
+	JID             string   `xml:"jid,attr"`
+	Name            string   `xml:"name,attr"`
+	Email           string   `xml:"email,attr"`
+	Status          string   `xml:"status,attr"`
+	PersonalMessage string   `xml:"personalmessage,attr"`
+	PMsg            string   `xml:"pmsg,attr"`
 	PhotoKey        string   `xml:"pk,attr"`
 	Subscription    string   `xml:"subscription,attr"`
 	HD              string   `xml:"hd,attr"`
@@ -1132,20 +1187,20 @@ type rawPresenceX struct {
 }
 
 type rawPresence struct {
-	From               string         `xml:"from,attr"`
-	Type               string         `xml:"type,attr"`
-	Chatroom           string         `xml:"chatroom,attr"`
-	Bulk               string         `xml:"bulk,attr"`
-	SyncPersonalMessage string        `xml:"syncpersonalmessage,attr"`
-	Profile            string         `xml:"profile,attr"`
-	TClient            string         `xml:"tclient,attr"`
-	NID                string         `xml:"nid,attr"`
-	API                string         `xml:"api,attr"`
-	NSID               string         `xml:"nsid,attr"`
-	Received           string         `xml:"received,attr"`
-	Show               string         `xml:"show"`
-	Status             string         `xml:"status"`
-	XList              []rawPresenceX `xml:"x"`
+	From                string         `xml:"from,attr"`
+	Type                string         `xml:"type,attr"`
+	Chatroom            string         `xml:"chatroom,attr"`
+	Bulk                string         `xml:"bulk,attr"`
+	SyncPersonalMessage string         `xml:"syncpersonalmessage,attr"`
+	Profile             string         `xml:"profile,attr"`
+	TClient             string         `xml:"tclient,attr"`
+	NID                 string         `xml:"nid,attr"`
+	API                 string         `xml:"api,attr"`
+	NSID                string         `xml:"nsid,attr"`
+	Received            string         `xml:"received,attr"`
+	Show                string         `xml:"show"`
+	Status              string         `xml:"status"`
+	XList               []rawPresenceX `xml:"x"`
 }
 
 func (c *XMPPClient) readLoop() {
@@ -1465,25 +1520,25 @@ func (c *XMPPClient) handleIQ(iq rawIQ) {
 			}
 		}
 		c.incomingFiles[sid] = pendingIncomingFile{
-			SID:               sid,
-			Hash:              siHash,
-			FromJID:           iq.From,
-			FileName:          fname,
-			FileDescription:   fileDesc,
-			Size:              iq.SI.File.Size,
-			MessageID:         siMsgID,
-			ReplyMessageID:    siReplyID,
-			DT:                strings.TrimSpace(iq.DT),
-			IsRoom:            isRoom,
-			ChatroomKey:       roomKey,
-			NeedAck:           iq.Ack == "1" || iq.SI.Ack == "1",
-			IsDownloadProfile: isDownloadProfile,
+			SID:                   sid,
+			Hash:                  siHash,
+			FromJID:               iq.From,
+			FileName:              fname,
+			FileDescription:       fileDesc,
+			Size:                  iq.SI.File.Size,
+			MessageID:             siMsgID,
+			ReplyMessageID:        siReplyID,
+			DT:                    strings.TrimSpace(iq.DT),
+			IsRoom:                isRoom,
+			ChatroomKey:           roomKey,
+			NeedAck:               iq.Ack == "1" || iq.SI.Ack == "1",
+			IsDownloadProfile:     isDownloadProfile,
 			IsDownloadRoomProfile: isDownloadRoomProfile,
-			IsOffline:         isOffline,
-			SessionID:         sessID,
-			EncKey:            encKey,
-			EncFileSize:       encSize,
-			CreatedAt:         time.Now(),
+			IsOffline:             isOffline,
+			SessionID:             sessID,
+			EncKey:                encKey,
+			EncFileSize:           encSize,
+			CreatedAt:             time.Now(),
 		}
 		c.incomingMu.Unlock()
 		logFileRxLine("SI sid=%s hash=%s from=%s room=%v offline=%v size=%d encKeyLen=%d encSize=%d internal=%v", sid, siHash, iq.From, isRoom, isOffline, iq.SI.File.Size, len(encKey), encSize, isInternalSI)
@@ -2387,7 +2442,7 @@ func (c *XMPPClient) SendChatRoomForm(roomJID, roomName string, owners, admins, 
 }
 
 // SubmitRoomSettingsForm mirrors the Edit Chat Room save (frmCustomGroups.SubmitChatRoomForm):
-// same muc#owner IQ plus notify/adminonlychat/leaveroom attrs and optional pkey='' photo removal.
+// same muc#owner IQ plus notify/adminonlychat/leaveroom attrs and optional pkey=” photo removal.
 func (c *XMPPClient) SubmitRoomSettingsForm(roomJID, roomName string, owners, admins, members []string, adminOnly, allowLeave, clearPhoto, withEditAttrs bool) error {
 	bare := bareJID(strings.TrimSpace(roomJID))
 	if bare == "" {
