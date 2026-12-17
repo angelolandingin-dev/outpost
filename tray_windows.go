@@ -25,6 +25,74 @@ import (
 //go:embed assets/outpost.ico
 var outpostICO []byte
 
+//go:embed assets/outpost-stable-mask.png
+var stableGlyphMaskPNG []byte
+
+var (
+	stableGlyphMaskOnce sync.Once
+	stableGlyphMask     *image.Gray
+)
+
+func loadStableGlyphMask() *image.Gray {
+	stableGlyphMaskOnce.Do(func() {
+		img, err := png.Decode(bytes.NewReader(stableGlyphMaskPNG))
+		if err != nil {
+			return
+		}
+		if g, ok := img.(*image.Gray); ok {
+			stableGlyphMask = g
+			return
+		}
+		b := img.Bounds()
+		g := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
+		for y := 0; y < b.Dy(); y++ {
+			for x := 0; x < b.Dx(); x++ {
+				g.SetGray(x, y, color.GrayModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.Gray))
+			}
+		}
+		stableGlyphMask = g
+	})
+	return stableGlyphMask
+}
+
+// stableGlyphSample bilinearly samples the outpost stable mark mask at icon
+// coordinates u,v in [-1,1] (matching the 1024-unit SVG canvas).
+func stableGlyphSample(mask *image.Gray, u, v float64) float64 {
+	if mask == nil {
+		return 0
+	}
+	b := mask.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w == 0 || h == 0 {
+		return 0
+	}
+	fx := (u+1.0)*0.5*float64(w) - 0.5
+	fy := (v+1.0)*0.5*float64(h) - 0.5
+	if fx < -0.5 || fy < -0.5 || fx > float64(w)-0.5 || fy > float64(h)-0.5 {
+		return 0
+	}
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	tx := fx - float64(x0)
+	ty := fy - float64(y0)
+	at := func(x, y int) float64 {
+		if x < 0 {
+			x = 0
+		} else if x >= w {
+			x = w - 1
+		}
+		if y < 0 {
+			y = 0
+		} else if y >= h {
+			y = h - 1
+		}
+		return float64(mask.Pix[(y-b.Min.Y)*mask.Stride+(x-b.Min.X)]) / 255.0
+	}
+	top := at(x0, y0)*(1-tx) + at(x0+1, y0)*tx
+	bottom := at(x0, y0+1)*(1-tx) + at(x0+1, y0+1)*tx
+	return top*(1-ty) + bottom*ty
+}
+
 const (
 	wmDestroy         = 0x0002
 	wmPaint           = 0x000F
@@ -991,17 +1059,8 @@ func renderDynamicIconPNG(size int, theme, accentHex string) []byte {
 	g1 = g1*0.86 + ag*0.14
 	b1 = b1*0.86 + ab*0.14
 
-	// Beacon dot highlight
-	dr, dg, db := ar, ag, ab
-	if !isLight {
-		dr = ar*0.65 + 255*0.35
-		dg = ag*0.65 + 255*0.35
-		db = ab*0.65 + 255*0.35
-	}
-
+	glyphMask := loadStableGlyphMask()
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	cos1, sin1 := math.Cos(0.28), math.Sin(0.28)
-	cos2, sin2 := math.Cos(1.30), math.Sin(1.30)
 
 	for py := 0; py < size; py++ {
 		for px := 0; px < size; px++ {
@@ -1040,28 +1099,10 @@ func renderDynamicIconPNG(size int, theme, accentHex string) []byte {
 						b = b*(1-rim) + ab*rim
 					}
 
-					cx, cy := u+0.04, v-0.04
-					dist := math.Hypot(cx, cy)
-					angle := math.Atan2(-cy, cx)
-					inGap := angle > 0.28 && angle < 1.30
-					ringSdf := math.Abs(dist-0.42) - 0.12
-					cap1 := math.Hypot(cx-0.42*cos1, cy+0.42*sin1) - 0.12
-					cap2 := math.Hypot(cx-0.42*cos2, cy+0.42*sin2) - 0.12
-					nodeSdf := math.Hypot(u-0.34, v+0.34) - 0.17
-
-					glyphSdf := math.Min(math.Min(cap1, cap2), nodeSdf)
-					if !inGap {
-						glyphSdf = math.Min(glyphSdf, ringSdf)
-					}
-					if glyphSdf < aa {
-						ga := 1.0 - smoothstepIcon(-aa, aa, glyphSdf)
-						gr, gg, gb := ar, ag, ab
-						if nodeSdf < aa {
-							gr, gg, gb = dr, dg, db
-						}
-						r = r*(1-ga) + gr*ga
-						g = g*(1-ga) + gg*ga
-						b = b*(1-ga) + gb*ga
+					if ga := stableGlyphSample(glyphMask, u, v); ga > 0 {
+						r = r*(1-ga) + ar*ga
+						g = g*(1-ga) + ag*ga
+						b = b*(1-ga) + ab*ga
 					}
 
 					sr += r * bgAlpha
