@@ -37,5 +37,5 @@ Built-in updates check GitHub Releases automatically and install in one click.
 
 - **Direct XMPP (`xmpp.go`):** Pure-Go XMPP client over TCP + `STARTTLS` (`SASL PLAIN`), handling Output Messenger's custom roster (`OM_6`), live presence snapshots (`cmd='46'`), receipts, and vCard updates.
 - **File & Avatar Transfers:** Standard XEP-0096 / XEP-0065 SOCKS5 transfers through the server's file relay (`14127`), plus `cmd='102'` profile photo ZIP sync.
-- **Shared Local Cache:** Reads `OMLog.db3` / `OM.db3` via safe SQLite snapshots (never locking the official client) and shares `C:\ProgramData\Output Messenger\Profile\` for avatars. Falls back to `%APPDATA%\om-receiver\` on standalone machines.
+- **Shared Local Cache:** Reads `OMLog.db3` / `OM.db3` via safe SQLite snapshots (never locking the official client) using Output Messenger's per-account profile folder (`%APPDATA%\Output Messenger\<ServerCode>`) and shares `C:\ProgramData\Output Messenger\Profile\` for avatars.
 - **Builds:** Pure-Go cross-compilation (`CGO_ENABLED=0`) + NSIS installer on GitHub Actions when a `v*` tag is pushed.
