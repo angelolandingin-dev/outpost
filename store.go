@@ -1726,6 +1726,9 @@ func scanMessagesRaw(rows *sql.Rows, tableName string, starredIDs map[string]boo
 		if starredIDs != nil && m.MessageID != "" && starredIDs[m.MessageID] {
 			m.IsStarred = true
 		}
+		if isMisparsedStarLogMessage(m.MessageID, m.Message) {
+			continue
+		}
 		if m.IsFile && isSyntheticReceivedBin(m.FileName) {
 			continue
 		}
