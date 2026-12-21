@@ -68,7 +68,9 @@ func TestHandleMessageSkipsMisparsedStarLogRow(t *testing.T) {
 }
 
 func TestOMLogSkipsAndRepairsMisparsedStarLogRows(t *testing.T) {
-	prof := ensureOMProfileDir(t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	prof := ensureOMProfileDir(t.TempDir(), "alexander")
 	if prof == "" {
 		t.Fatal("failed to init profile dir")
 	}
