@@ -1073,6 +1073,11 @@ func (a *App) Login(host string, port int, username, password string, remember b
 
 	go a.flushOutbox()
 	go a.joinKnownRooms(client)
+	// Drain offline chats & backlog immediately after login/bind so we don't lose
+	// a 2-second race on servers with destructive offline queues (saveLog=false).
+	go func() {
+		_ = a.SyncBacklog(3)
+	}()
 	go func() {
 		time.Sleep(2 * time.Second)
 		a.mu.RLock()
@@ -1088,9 +1093,6 @@ func (a *App) Login(host string, port int, username, password string, remember b
 		}
 		a.mu.RUnlock()
 		repairProfileSmallThumbs()
-		repairOMLogCompatibility(prof, user, nameMap)
-		// Backlog sync can reinsert rows; repair again after it lands.
-		_ = a.SyncBacklog(3)
 		repairOMLogCompatibility(prof, user, nameMap)
 	}()
 
@@ -1442,13 +1444,13 @@ func (a *App) handleXMPPMessage(msg Message) {
 		profDir := a.profileDir
 		username := a.auth.Username
 		a.mu.Unlock()
-		go upsertOMLogMessage(profDir, username, mergedMsg)
+		enqueueOMLogUpsert(profDir, username, mergedMsg)
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "om:message", mergedMsg)
 		}
 		return
 	}
-	a.messages = append(a.messages, msg)
+	a.messages = insertMessageChronoLocked(a.messages, msg)
 	a.status.MessageCount = len(a.messages)
 	a.status.LastSync = time.Now().Format("15:04:05")
 	statusCopy := a.status
@@ -1456,7 +1458,7 @@ func (a *App) handleXMPPMessage(msg Message) {
 	username := a.auth.Username
 	a.mu.Unlock()
 
-	go upsertOMLogMessage(profDir, username, msg)
+	enqueueOMLogUpsert(profDir, username, msg)
 
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "om:message", msg)
@@ -4026,6 +4028,80 @@ func (a *App) RefreshNow() BootstrapData {
 	return a.GetBootstrap()
 }
 
+type omLogUpsertJob struct {
+	profileDir string
+	username   string
+	msg        Message
+}
+
+var (
+	omLogQueueOnce sync.Once
+	omLogQueueCh   chan omLogUpsertJob
+)
+
+func enqueueOMLogUpsert(profileDir, username string, msg Message) {
+	omLogQueueOnce.Do(func() {
+		omLogQueueCh = make(chan omLogUpsertJob, 1024)
+		go func() {
+			for job := range omLogQueueCh {
+				upsertOMLogMessage(job.profileDir, job.username, job.msg)
+			}
+		}()
+	})
+	select {
+	case omLogQueueCh <- omLogUpsertJob{profileDir: profileDir, username: username, msg: msg}:
+	default:
+		go upsertOMLogMessage(profileDir, username, msg)
+	}
+}
+
+func messageSortKey(m Message) string {
+	return m.Date + " " + m.Time
+}
+
+func insertMessageChronoLocked(messages []Message, msg Message) []Message {
+	key := messageSortKey(msg)
+	n := len(messages)
+	if n == 0 || key == " " || messageSortKey(messages[n-1]) <= key {
+		return append(messages, msg)
+	}
+	idx := n
+	for idx > 0 && messageSortKey(messages[idx-1]) > key {
+		idx--
+	}
+	messages = append(messages, Message{})
+	copy(messages[idx+1:], messages[idx:])
+	messages[idx] = msg
+	return messages
+}
+
+type msgCursorEntry struct {
+	id   string
+	key  string
+	utc  string
+}
+
+func insertCursorTop5(entries []msgCursorEntry, cand msgCursorEntry) []msgCursorEntry {
+	for _, e := range entries {
+		if strings.EqualFold(e.id, cand.id) {
+			return entries
+		}
+	}
+	idx := len(entries)
+	for idx > 0 && entries[idx-1].key < cand.key {
+		idx--
+	}
+	if idx >= 5 {
+		return entries
+	}
+	if len(entries) < 5 {
+		entries = append(entries, msgCursorEntry{})
+	}
+	copy(entries[idx+1:], entries[idx:])
+	entries[idx] = cand
+	return entries
+}
+
 func (a *App) SyncBacklog(days int) error {
 	if days <= 0 {
 		days = 3
@@ -4033,58 +4109,44 @@ func (a *App) SyncBacklog(days int) error {
 	a.mu.RLock()
 	client := a.xmpp
 	connected := a.status.Connected
-	var lastMsgID, lastUTC, lastStarID, lastStarUTC string
-	var dmRecentIDs []string
-	type roomCursor struct {
-		lastID  string
-		ids     []string
-		lastUTC string
-	}
-	roomCursors := make(map[string]*roomCursor)
-	for i := len(a.messages) - 1; i >= 0; i-- {
+	var lastMsgID, lastUTC, lastStarID, lastStarUTC, lastStarKey string
+	var dmTop []msgCursorEntry
+	roomTop := make(map[string][]msgCursorEntry)
+	for i := range a.messages {
 		m := a.messages[i]
 		mid := strings.TrimSpace(m.MessageID)
 		if mid == "" {
 			continue
 		}
+		key := messageSortKey(m)
+		utc := ""
+		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", key, time.Local); err == nil {
+			utc = parsed.UTC().Format("2006-01-02 15:04:05")
+		}
+		cand := msgCursorEntry{id: mid, key: key, utc: utc}
+		if m.IsStarred && key >= lastStarKey {
+			lastStarKey = key
+			lastStarID = mid
+			lastStarUTC = utc
+		}
 		if !m.IsChatroom {
-			if lastMsgID == "" {
-				lastMsgID = mid
-				if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
-					lastUTC = parsed.UTC().Format("2006-01-02 15:04:05")
-				}
-			}
-			if len(dmRecentIDs) < 5 {
-				dmRecentIDs = append(dmRecentIDs, mid)
-			}
+			dmTop = insertCursorTop5(dmTop, cand)
 		} else {
 			rk := strings.ToLower(bareJID(strings.TrimSpace(m.GroupChatKey)))
 			if rk == "" {
 				rk = strings.ToLower(bareJID(strings.TrimSpace(m.ChatKey)))
 			}
 			if rk != "" {
-				rc := roomCursors[rk]
-				if rc == nil {
-					rc = &roomCursor{lastID: mid}
-					if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
-						rc.lastUTC = parsed.UTC().Format("2006-01-02 15:04:05")
-					}
-					roomCursors[rk] = rc
-				}
-				if len(rc.ids) < 5 {
-					rc.ids = append(rc.ids, mid)
-				}
+				roomTop[rk] = insertCursorTop5(roomTop[rk], cand)
 			}
 		}
 	}
-	for i := len(a.messages) - 1; i >= 0; i-- {
-		m := a.messages[i]
-		if m.IsStarred && strings.TrimSpace(m.MessageID) != "" {
-			lastStarID = strings.TrimSpace(m.MessageID)
-			if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
-				lastStarUTC = parsed.UTC().Format("2006-01-02 15:04:05")
-			}
-			break
+	var dmRecentIDs []string
+	if len(dmTop) > 0 {
+		lastMsgID = dmTop[0].id
+		lastUTC = dmTop[0].utc
+		for _, e := range dmTop {
+			dmRecentIDs = append(dmRecentIDs, e.id)
 		}
 	}
 	// Build per-RSID chatroom backlog specs matching ChatRoom.RequestChatroomMessage.
@@ -4106,12 +4168,16 @@ func (a *App) SyncBacklog(days int) error {
 			if r.IsRemoteServer && r.RemoteServerID > 0 {
 				rsid = r.RemoteServerID
 			}
-			if rc := roomCursors[low]; rc != nil && rc.lastID != "" {
-				t := rc.lastUTC
+			if top := roomTop[low]; len(top) > 0 && top[0].id != "" {
+				ids := make([]string, 0, len(top))
+				for _, e := range top {
+					ids = append(ids, e.id)
+				}
+				t := top[0].utc
 				if t == "" {
 					t = fallbackUTC
 				}
-				roomsByRSID[rsid] = append(roomsByRSID[rsid], fmt.Sprintf("%s|%s|%s|%s", rk, rc.lastID, strings.Join(rc.ids, ","), t))
+				roomsByRSID[rsid] = append(roomsByRSID[rsid], fmt.Sprintf("%s|%s|%s|%s", rk, top[0].id, strings.Join(ids, ","), t))
 			} else {
 				roomsByRSID[rsid] = append(roomsByRSID[rsid], fmt.Sprintf("%s|||%s", rk, fallbackUTC))
 			}
