@@ -734,14 +734,11 @@ func (a *App) applyLocalStars(msgs []Message) {
 func (a *App) loadLocalHistory() {
 	a.mu.RLock()
 	preferred := a.config.ProfileDir
-	username := a.auth.Username
-	if username == "" {
-		username = a.config.Username
-	}
+	userID := a.config.UserID
 	monthCount := a.monthsToLoad
 	a.mu.RUnlock()
 
-	profileDir := ensureOMProfileDir(preferred, username)
+	profileDir := resolveStartupProfileDir(preferred, userID)
 	var meta *MetadataCache
 	var allMonths, loadedMonths []string
 	var msgs []Message
@@ -808,13 +805,8 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	if old != nil {
 		old.Close()
 	}
-	if initProfileDir == "" || !strings.EqualFold(prevUsername, username) {
-		if resolved := ensureOMProfileDir(preferredProfileDir, username); resolved != "" {
-			initProfileDir = resolved
-		}
-	}
 
-	client, err := DialAndLoginXMPP(XMPPCredentials{
+	client, err := dialAndLoginXMPP(XMPPCredentials{
 		Host:       host,
 		Port:       port,
 		Username:   username,
@@ -872,10 +864,10 @@ func (a *App) Login(host string, port int, username, password string, remember b
 
 	accountUserID := client.AccountUserID()
 	serverDisplayName := client.SelfDisplayName()
-	profileDir := initProfileDir
-	if profileDir == "" {
-		profileDir = ensureOMProfileDir(preferredProfileDir, username)
-	}
+	a.mu.RLock()
+	preferredProfileDir = a.config.ProfileDir
+	a.mu.RUnlock()
+	profileDir := resolveLoginProfileDir(preferredProfileDir, accountUserID)
 
 	nowStr := time.Now().Format("15:04:05")
 	a.mu.Lock()
@@ -1068,6 +1060,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	a.mu.RUnlock()
 
 	_ = saveConfigFile(cfgCopy)
+	client.Start()
 	if strings.TrimSpace(cfgCopy.PersonalMessage) != "" {
 		presType, show := presenceArgsForStatus(statusCopy.MyStatus)
 		_ = client.SendPresence(presType, show, strings.TrimSpace(cfgCopy.PersonalMessage))
@@ -1076,9 +1069,6 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "om:auth", authCopy)
 		runtime.EventsEmit(a.ctx, "om:status", statusCopy)
-		if needHistoryReload {
-			runtime.EventsEmit(a.ctx, "om:sync", true)
-		}
 	}
 
 	go a.flushOutbox()

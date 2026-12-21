@@ -9,10 +9,74 @@ import (
 	"time"
 )
 
-func TestEnsureOMProfileDirReusesLatestExistingProfile(t *testing.T) {
+func TestProfileFolderCodeMatchesOutputMessenger(t *testing.T) {
+	cases := []struct {
+		userID int64
+		want   string
+	}{
+		{87, "IHAAA"},
+		{101, "BABAAA"},
+		{54, "FEAAA"},
+		{9, "JAAA"},
+		{0, ""},
+	}
+	for _, tc := range cases {
+		if got := profileFolderCode(tc.userID); got != tc.want {
+			t.Fatalf("profileFolderCode(%d) = %q, want %q", tc.userID, got, tc.want)
+		}
+	}
+}
+
+func TestAccountSwitchUsesServerUserProfileDirectory(t *testing.T) {
 	appData := t.TempDir()
 	t.Setenv("APPDATA", appData)
 	t.Setenv("LOCALAPPDATA", t.TempDir())
+
+	for _, code := range []string{"IHAAA", "JAAA"} {
+		if readOutputMessengerSetting("FOLDERPATH"+code) != "" {
+			t.Skipf("Output Messenger registry redirects FOLDERPATH%s", code)
+		}
+	}
+
+	root := filepath.Join(appData, "Output Messenger")
+	markDir := filepath.Join(root, "IHAAA")
+	if err := os.MkdirAll(filepath.Join(markDir, "Log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(markDir, "Log", "OMLog.db3"), []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Logging in as server user 9 (Eulysis) must use Output Messenger's JAAA
+	// profile folder, not reuse the existing IHAAA profile from user 87.
+	eulysisDir := resolveLoginProfileDir("", 9)
+	wantEulysis := filepath.Join(root, "JAAA")
+	if eulysisDir != wantEulysis {
+		t.Fatalf("resolveLoginProfileDir(user 9) = %q, want %q", eulysisDir, wantEulysis)
+	}
+	if !hasOMLogDB(wantEulysis) {
+		t.Fatalf("new account profile missing Log/OMLog.db3 at %q", wantEulysis)
+	}
+
+	if got := resolveLoginProfileDir("", 87); got != markDir {
+		t.Fatalf("resolveLoginProfileDir(user 87) = %q, want existing %q", got, markDir)
+	}
+
+	if got := resolveStartupProfileDir("", 9); got != wantEulysis {
+		t.Fatalf("resolveStartupProfileDir(saved user 9) = %q, want %q", got, wantEulysis)
+	}
+}
+
+func TestStartupProfileLegacyFallbackOnlyWithoutUserID(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+
+	for _, code := range []string{"IHAAA", "FEAAA"} {
+		if readOutputMessengerSetting("FOLDERPATH"+code) != "" {
+			t.Skipf("Output Messenger registry redirects FOLDERPATH%s", code)
+		}
+	}
 
 	root := filepath.Join(appData, "Output Messenger")
 	oldDir := filepath.Join(root, "FEAAA")
@@ -28,8 +92,11 @@ func TestEnsureOMProfileDirReusesLatestExistingProfile(t *testing.T) {
 	oldTime := time.Now().Add(-time.Hour)
 	_ = os.Chtimes(filepath.Join(oldDir, "Log", "OMLog.db3"), oldTime, oldTime)
 
-	if got := ensureOMProfileDir("", "any_user"); got != latestDir {
-		t.Fatalf("ensureOMProfileDir = %q, want latest %q", got, latestDir)
+	if got := resolveStartupProfileDir("", 0); got != latestDir {
+		t.Fatalf("legacy startup fallback = %q, want latest %q", got, latestDir)
+	}
+	if got := resolveStartupProfileDir("", 87); got != latestDir {
+		t.Fatalf("startup for saved user 87 = %q, want %q", got, latestDir)
 	}
 }
 

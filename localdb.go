@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,51 +30,68 @@ func cleanupLegacyLocalDB() {
 	}
 }
 
-func sanitizeProfileFolderName(username string) string {
-	s := strings.TrimSpace(username)
-	if s == "" {
-		return "Default"
+// profileFolderCode mirrors Output Messenger's Modcommon.Number2String(userID * 1000):
+// each decimal digit becomes a letter starting at 'A', so server user 87 maps to "IHAAA".
+func profileFolderCode(userID int64) string {
+	if userID <= 0 {
+		return ""
 	}
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			b.WriteRune(r)
-		}
+	digits := strconv.FormatInt(userID*1000, 10)
+	code := make([]byte, len(digits))
+	for i := range digits {
+		code[i] = byte('A' + (digits[i] - '0'))
 	}
-	out := strings.TrimSpace(b.String())
-	if out == "" {
-		return "Default"
-	}
-	return strings.ToUpper(out)
+	return string(code)
 }
 
-// ensureOMProfileDir resolves an existing Output Messenger profile directory, or
-// initializes a brand-new Output-compatible profile folder under %APPDATA%\Output Messenger\<PROFILE>\
-// when Output Messenger is not installed on the machine.
-func ensureOMProfileDir(preferred, username string) string {
-	if existing := resolveProfileDir(preferred); existing != "" {
-		if _, err := os.Stat(filepath.Join(existing, "Log", "OMLog.db3")); err == nil {
-			return existing
-		}
+func omAppDataRoot() string {
+	if appData := os.Getenv("APPDATA"); appData != "" {
+		return appData
 	}
+	if d, err := os.UserConfigDir(); err == nil && d != "" {
+		return d
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "AppData", "Roaming")
+	}
+	return ""
+}
 
-	root := strings.TrimSpace(preferred)
+// officialOMProfileDir mirrors OutputMessenger.GetAppDataPath for a server user ID:
+// %APPDATA%\Output Messenger\<ServerCode>, honoring the same FOLDERPATH<ServerCode>
+// registry override Output Messenger uses when a profile folder was relocated.
+func officialOMProfileDir(userID int64) string {
+	code := profileFolderCode(userID)
+	if code == "" {
+		return ""
+	}
+	if custom := strings.TrimSpace(readOutputMessengerSetting("FOLDERPATH" + code)); custom != "" {
+		return custom
+	}
+	root := omAppDataRoot()
 	if root == "" {
-		appData := os.Getenv("APPDATA")
-		if appData == "" {
-			if d, err := os.UserConfigDir(); err == nil {
-				appData = d
-			}
-		}
-		if appData == "" {
-			if home, err := os.UserHomeDir(); err == nil {
-				appData = filepath.Join(home, "AppData", "Roaming")
-			}
-		}
-		if appData == "" {
-			return ""
-		}
-		root = filepath.Join(appData, "Output Messenger", sanitizeProfileFolderName(username))
+		return ""
+	}
+	return filepath.Join(root, "Output Messenger", code)
+}
+
+func hasOMLogDB(profileDir string) bool {
+	if strings.TrimSpace(profileDir) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(profileDir, "Log", "OMLog.db3"))
+	return err == nil && !info.IsDir()
+}
+
+// ensureOMProfileDir initializes the supplied Output Messenger profile directory
+// when needed. It never redirects to a different account's profile.
+func ensureOMProfileDir(profileDir string) string {
+	root := strings.TrimSpace(profileDir)
+	if root == "" {
+		return ""
+	}
+	if hasOMLogDB(root) {
+		return root
 	}
 
 	logDir := filepath.Join(root, "Log")
@@ -90,6 +108,35 @@ func ensureOMProfileDir(preferred, username string) string {
 	}
 	return root
 }
+
+func resolveStartupProfileDir(preferred string, userID int64) string {
+	if p := strings.TrimSpace(preferred); p != "" {
+		return ensureOMProfileDir(p)
+	}
+	if userID > 0 {
+		if p := officialOMProfileDir(userID); p != "" && hasOMLogDB(p) {
+			return p
+		}
+		return ""
+	}
+	if p := resolveProfileDir(""); p != "" {
+		return p
+	}
+	return ""
+}
+
+func resolveLoginProfileDir(preferred string, userID int64) string {
+	if p := strings.TrimSpace(preferred); p != "" {
+		return ensureOMProfileDir(p)
+	}
+	if userID > 0 {
+		if p := officialOMProfileDir(userID); p != "" {
+			return ensureOMProfileDir(p)
+		}
+	}
+	return ""
+}
+
 // ensureOMLogMonthTable creates om_starred_messages and the monthly MYYYYMM table
 // using Output Messenger's exact SQLite schema when initializing a fresh DB or new month.
 func ensureOMLogMonthTable(db *sql.DB, table string) error {
@@ -141,7 +188,7 @@ func ensureOMLogMonthTable(db *sql.DB, table string) error {
 }
 
 func openOMLogWritable(profileDir, username, table string) (*sql.DB, map[string]bool, string, error) {
-	prof := ensureOMProfileDir(profileDir, username)
+	prof := ensureOMProfileDir(profileDir)
 	if prof == "" {
 		return nil, nil, "", fmt.Errorf("profile dir unavailable")
 	}

@@ -6552,7 +6552,7 @@
     $("autoUpdateToggle").checked = Boolean(cfg.autoCheckUpdates);
     if ($("prereleaseToggle")) $("prereleaseToggle").checked = Boolean(cfg.includePrereleases);
 
-    const opts = [`<option value="">Auto-detect latest profile</option>`];
+    const opts = [`<option value="">Auto (signed-in Output Messenger account)</option>`];
     for (const p of state.profiles) {
       const sel = cfg.profileDir === p ? "selected" : "";
       opts.push(`<option value="${esc(p)}" ${sel}>${esc(p)}</option>`);
@@ -9548,7 +9548,7 @@
       const wasAuthed = Boolean(state.auth && state.auth.authenticated);
       state.auth = auth;
       renderAuthView();
-      if (!wasAuthed && auth.authenticated) {
+      if (!wasAuthed && auth.authenticated && !state.messages.length) {
         api()?.GetBootstrap?.().then((d) => hydrate(d, true)).catch(() => {});
       }
     });
