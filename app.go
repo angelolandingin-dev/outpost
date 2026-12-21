@@ -734,11 +734,14 @@ func (a *App) applyLocalStars(msgs []Message) {
 func (a *App) loadLocalHistory() {
 	a.mu.RLock()
 	preferred := a.config.ProfileDir
-	userID := a.config.UserID
+	username := a.auth.Username
+	if username == "" {
+		username = a.config.Username
+	}
 	monthCount := a.monthsToLoad
 	a.mu.RUnlock()
 
-	profileDir := resolveStartupProfileDir(preferred, userID)
+	profileDir := ensureOMProfileDir(preferred, username)
 	var meta *MetadataCache
 	var allMonths, loadedMonths []string
 	var msgs []Message
@@ -805,8 +808,13 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	if old != nil {
 		old.Close()
 	}
+	if initProfileDir == "" || !strings.EqualFold(prevUsername, username) {
+		if resolved := ensureOMProfileDir(preferredProfileDir, username); resolved != "" {
+			initProfileDir = resolved
+		}
+	}
 
-	client, err := dialAndLoginXMPP(XMPPCredentials{
+	client, err := DialAndLoginXMPP(XMPPCredentials{
 		Host:       host,
 		Port:       port,
 		Username:   username,
@@ -864,10 +872,10 @@ func (a *App) Login(host string, port int, username, password string, remember b
 
 	accountUserID := client.AccountUserID()
 	serverDisplayName := client.SelfDisplayName()
-	a.mu.RLock()
-	preferredProfileDir = a.config.ProfileDir
-	a.mu.RUnlock()
-	profileDir, migratedLegacy := resolveLoginProfileDirForUser(preferredProfileDir, accountUserID, username)
+	profileDir := initProfileDir
+	if profileDir == "" {
+		profileDir = ensureOMProfileDir(preferredProfileDir, username)
+	}
 
 	nowStr := time.Now().Format("15:04:05")
 	a.mu.Lock()
@@ -922,7 +930,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	}
 	a.status.PersonalMessage = a.config.PersonalMessage
 	a.status.ServerAddr = fmt.Sprintf("%s:%d", host, port)
-	needHistoryReload := migratedLegacy || len(a.messages) == 0 || prevProfileDir == "" || !strings.EqualFold(prevProfileDir, profileDir) || !strings.EqualFold(prevUsername, username)
+	needHistoryReload := len(a.messages) == 0 || prevProfileDir == "" || !strings.EqualFold(prevProfileDir, profileDir) || !strings.EqualFold(prevUsername, username)
 	monthCount := a.monthsToLoad
 	a.mu.Unlock()
 
@@ -1060,7 +1068,6 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	a.mu.RUnlock()
 
 	_ = saveConfigFile(cfgCopy)
-	client.Start()
 	if strings.TrimSpace(cfgCopy.PersonalMessage) != "" {
 		presType, show := presenceArgsForStatus(statusCopy.MyStatus)
 		_ = client.SendPresence(presType, show, strings.TrimSpace(cfgCopy.PersonalMessage))
@@ -1069,6 +1076,9 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "om:auth", authCopy)
 		runtime.EventsEmit(a.ctx, "om:status", statusCopy)
+		if needHistoryReload {
+			runtime.EventsEmit(a.ctx, "om:sync", true)
+		}
 	}
 
 	go a.flushOutbox()
