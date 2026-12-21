@@ -9317,7 +9317,11 @@
     state.status = data.status || state.status;
     state.config = { ...state.config, ...(data.config || {}) };
     state.onlineOnly = state.config.peopleOnlineOnly !== false;
-    state.messages = data.messages || [];
+    state.messages = (data.messages || []).slice().sort((a, b) => {
+      const ka = `${a.date || ""} ${a.time || ""}`;
+      const kb = `${b.date || ""} ${b.time || ""}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
     state.contacts = data.contacts || [];
     state.chatrooms = data.chatrooms || [];
     normalizeAvatarBlobUrls(state.contacts, state.chatrooms);
