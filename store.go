@@ -906,7 +906,7 @@ func resolveProfileDir(preferred string) string {
 }
 
 func resolveSharedFilesDir(profileDir, subFolder, fallbackSub string) string {
-	prof := ensureOMProfileDir(profileDir, "")
+	prof := ensureOMProfileDir(profileDir)
 	if prof != "" {
 		if info, err := os.Stat(prof); err == nil && info.IsDir() {
 			dir := filepath.Join(prof, subFolder)
