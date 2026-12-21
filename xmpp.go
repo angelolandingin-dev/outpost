@@ -2376,6 +2376,9 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		))
 	}
 
+	if rm.OffMsg == "1" || rm.SyncLog == "1" {
+		logFileRxLine("OFFMSGRX id=%s from=%s to=%s type=%s room=%v offmsg=%q synclog=%q cmd=%q dt=%q", msgID, rm.From, rm.To, rm.Type, isRoom, rm.OffMsg, rm.SyncLog, rm.Cmd, rm.DT)
+	}
 	if c.cb.OnMessage != nil {
 		c.cb.OnMessage(msg)
 	}
@@ -3055,6 +3058,7 @@ func (c *XMPPClient) RequestStarredSync(lastMsgID, lastUTC string) error {
 // CSConnection.RequestOfflineMessage -> CAD.OfflineMsg (cmd=10) on the official
 // Output Messenger server to flush queued om_offline_message rows and offline files.
 func (c *XMPPClient) RequestOfflineMessages() error {
+	logFileRxLine("SYNCTX cmd=52 from=%s", c.myJID)
 	return c.sendRaw(fmt.Sprintf(
 		`<message type='custom' from='%s' mt='5' cmd='52'/>`,
 		xmlEscape(c.myJID),
@@ -3091,6 +3095,7 @@ func (c *XMPPClient) RequestBacklogSyncWithAMID(lastMsgID, amid, lastUTC string,
 		// Server-side chat log storage is off: fetch the offline message queue only.
 		attrs += ` offline='1'`
 	}
+	logFileRxLine("SYNCTX dm saveLog=%v mid=%q tdt=%q", c.saveLogOnServer, lastMsgID, lastUTC)
 	return c.sendRaw(fmt.Sprintf(`<message %s/>`, attrs))
 }
 
@@ -3109,6 +3114,7 @@ func (c *XMPPClient) RequestChatroomBacklogSync(roomSpecs string, rsid int64) er
 	if rsid > 0 {
 		attrs += fmt.Sprintf(` rsid='%d'`, rsid)
 	}
+	logFileRxLine("SYNCTX rooms rsid=%d count=%d", rsid, strings.Count(roomSpecs, ";")+1)
 	return c.sendRaw(fmt.Sprintf(`<message %s/>`, attrs))
 }
 

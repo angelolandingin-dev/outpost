@@ -9397,7 +9397,24 @@
         }
         return;
       }
-      state.messages.push(msg);
+      const msgKey = `${msg.date || ""} ${msg.time || ""}`;
+      let insertedOutOfOrder = false;
+      if (state.messages.length > 0 && msg.date && msg.time) {
+        const last = state.messages[state.messages.length - 1];
+        const lastKey = `${last.date || ""} ${last.time || ""}`;
+        if (lastKey > msgKey) {
+          let pos = state.messages.length;
+          while (pos > 0 && `${state.messages[pos - 1].date || ""} ${state.messages[pos - 1].time || ""}` > msgKey) {
+            pos--;
+          }
+          state.messages.splice(pos, 0, msg);
+          insertedOutOfOrder = true;
+        } else {
+          state.messages.push(msg);
+        }
+      } else {
+        state.messages.push(msg);
+      }
 
       const key = messageConvoKey(msg);
       const freshKey = `${msg.table}:${msg.logId}`;
@@ -9421,7 +9438,7 @@
         touchRecentConvo(key, true, true);
       }
 
-      if (state.activeConvo !== key && !msg.isOutgoing && !isHistorical) {
+      if (state.activeConvo !== key && !msg.isOutgoing && (msg.isUnread || !isHistorical)) {
         state.unreadByConvo.set(key, (state.unreadByConvo.get(key) || 0) + 1);
       }
 
@@ -9449,7 +9466,11 @@
       if (state.activeConvo === key) {
         const shouldScroll = atBottom || msg.isOutgoing;
         state.pinBottom = shouldScroll;
-        appendMessageToTimeline(msg);
+        if (insertedOutOfOrder) {
+          renderTimeline(false);
+        } else {
+          appendMessageToTimeline(msg);
+        }
         if (shouldScroll) {
           scrollToBottom(false);
         } else {

@@ -267,3 +267,65 @@ func TestHandleMessageOfflineAndSyncLogAttributes(t *testing.T) {
 		t.Fatalf("synced/offline messages should not emit live delivered receipt: %s", receipt)
 	}
 }
+
+func TestChronoInsertAndOutOfOrderCursorSelection(t *testing.T) {
+	var msgs []Message
+	msgs = insertMessageChronoLocked(msgs, Message{MessageID: "dec19-a", Date: "2026-12-19", Time: "16:54:29", IsChatroom: true, GroupChatKey: "r@conference.a"})
+	msgs = insertMessageChronoLocked(msgs, Message{MessageID: "dec21-a", Date: "2026-12-21", Time: "07:53:44", IsChatroom: true, GroupChatKey: "r@conference.a"})
+	msgs = insertMessageChronoLocked(msgs, Message{MessageID: "dec21-b", Date: "2026-12-21", Time: "08:01:11", IsChatroom: true, GroupChatKey: "r@conference.a"})
+	// Older message arriving after newer messages must be inserted in chronological order.
+	msgs = insertMessageChronoLocked(msgs, Message{MessageID: "dec19-b", Date: "2026-12-19", Time: "16:55:44", IsChatroom: true, GroupChatKey: "r@conference.a"})
+
+	wantOrder := []string{"dec19-a", "dec19-b", "dec21-a", "dec21-b"}
+	for i, want := range wantOrder {
+		if msgs[i].MessageID != want {
+			t.Fatalf("msgs[%d].MessageID = %q, want %q", i, msgs[i].MessageID, want)
+		}
+	}
+
+	// Even if a.messages contains pre-existing out-of-order DB rows, SyncBacklog picks the chronologically newest cursor.
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	c := &XMPPClient{conn: clientConn, myJID: "87@a/om", saveLogOnServer: true}
+	a := &App{
+		xmpp:   c,
+		status: StatusInfo{Connected: true},
+		meta: &MetadataCache{
+			Chatrooms: []Chatroom{{Key: "r@conference.a", Name: "Room"}},
+		},
+		messages: []Message{
+			{MessageID: "dm-new", Date: "2026-12-21", Time: "08:05:00", IsChatroom: false},
+			{MessageID: "dm-old", Date: "2026-12-19", Time: "12:00:00", IsChatroom: false},
+			{MessageID: "room-new", Date: "2026-12-21", Time: "08:01:11", IsChatroom: true, GroupChatKey: "r@conference.a"},
+			{MessageID: "room-old", Date: "2026-12-19", Time: "16:55:44", IsChatroom: true, GroupChatKey: "r@conference.a"},
+		},
+	}
+
+	collected := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		buf := make([]byte, 8192)
+		for {
+			_ = serverConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			n, err := serverConn.Read(buf)
+			if n > 0 {
+				sb.Write(buf[:n])
+			}
+			if err != nil {
+				break
+			}
+		}
+		collected <- sb.String()
+	}()
+	if err := a.SyncBacklog(3); err != nil {
+		t.Fatal(err)
+	}
+	wire := <-collected
+	if !strings.Contains(wire, "mid='dm-new' amid='dm-new,dm-old'") {
+		t.Fatalf("DM cursor did not pick chronologically newest message: %s", wire)
+	}
+	if !strings.Contains(wire, "mid='r@conference.a|room-new|room-new,room-old|") {
+		t.Fatalf("Room cursor did not pick chronologically newest message: %s", wire)
+	}
+}
