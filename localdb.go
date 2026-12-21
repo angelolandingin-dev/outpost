@@ -57,9 +57,69 @@ func omAppDataRoot() string {
 	return ""
 }
 
+func omProfileRoots() []string {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(base string) {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			return
+		}
+		p := filepath.Join(base, "Output Messenger")
+		low := strings.ToLower(p)
+		if !seen[low] {
+			seen[low] = true
+			roots = append(roots, p)
+		}
+	}
+	if appData := omAppDataRoot(); appData != "" {
+		add(appData)
+	}
+	if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+		add(localApp)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, "Documents"))
+	}
+	return roots
+}
+
+func sanitizeProfileFolderName(username string) string {
+	s := strings.TrimSpace(username)
+	if s == "" {
+		return "Default"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "Default"
+	}
+	return strings.ToUpper(out)
+}
+
+func legacyUsernameProfileDir(username string) string {
+	if strings.TrimSpace(username) == "" {
+		return ""
+	}
+	folder := sanitizeProfileFolderName(username)
+	for _, root := range omProfileRoots() {
+		cand := filepath.Join(root, folder)
+		if hasOMLogDB(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
 // officialOMProfileDir mirrors OutputMessenger.GetAppDataPath for a server user ID:
 // %APPDATA%\Output Messenger\<ServerCode>, honoring the same FOLDERPATH<ServerCode>
-// registry override Output Messenger uses when a profile folder was relocated.
+// registry override Output Messenger uses when a profile folder was relocated, and
+// reusing an existing <ServerCode> folder under %LOCALAPPDATA% or Documents if present.
 func officialOMProfileDir(userID int64) string {
 	code := profileFolderCode(userID)
 	if code == "" {
@@ -67,6 +127,12 @@ func officialOMProfileDir(userID int64) string {
 	}
 	if custom := strings.TrimSpace(readOutputMessengerSetting("FOLDERPATH" + code)); custom != "" {
 		return custom
+	}
+	for _, root := range omProfileRoots() {
+		cand := filepath.Join(root, code)
+		if hasOMLogDB(cand) {
+			return cand
+		}
 	}
 	root := omAppDataRoot()
 	if root == "" {
@@ -126,15 +192,338 @@ func resolveStartupProfileDir(preferred string, userID int64) string {
 }
 
 func resolveLoginProfileDir(preferred string, userID int64) string {
+	dir, _ := resolveLoginProfileDirForUser(preferred, userID, "")
+	return dir
+}
+
+// resolveLoginProfileDirForUser resolves the account's official profile directory
+// and migrates/merges any legacy pre-v0.13.22 per-username Outpost profile folder
+// (%APPDATA%\Output Messenger\<SANITIZED_USERNAME>) into it once without losing
+// newer messages already written to the official folder.
+func resolveLoginProfileDirForUser(preferred string, userID int64, username string) (string, bool) {
 	if p := strings.TrimSpace(preferred); p != "" {
-		return ensureOMProfileDir(p)
+		return ensureOMProfileDir(p), false
 	}
 	if userID > 0 {
-		if p := officialOMProfileDir(userID); p != "" {
-			return ensureOMProfileDir(p)
+		target := officialOMProfileDir(userID)
+		if target == "" {
+			return "", false
+		}
+		migrated := false
+		if legacy := legacyUsernameProfileDir(username); legacy != "" && !strings.EqualFold(legacy, target) {
+			migrated = migrateLegacyProfileInto(target, legacy)
+		}
+		return ensureOMProfileDir(target), migrated
+	}
+	if legacy := legacyUsernameProfileDir(username); legacy != "" {
+		return legacy, false
+	}
+	if strings.TrimSpace(username) != "" {
+		if root := omAppDataRoot(); root != "" {
+			return ensureOMProfileDir(filepath.Join(root, "Output Messenger", sanitizeProfileFolderName(username))), false
 		}
 	}
-	return ""
+	return "", false
+}
+
+// migrateLegacyProfileInto copies or merges a pre-v0.13.22 Outpost username profile
+// into the official <ServerCode> profile folder. Legacy files are never deleted.
+func migrateLegacyProfileInto(targetDir, legacyDir string) bool {
+	legacyLog := filepath.Join(legacyDir, "Log", "OMLog.db3")
+	info, err := os.Stat(legacyLog)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return false
+	}
+	stamp := fmt.Sprintf("%s|%d|%d", strings.ToLower(legacyDir), info.Size(), info.ModTime().UnixNano())
+	markerPath := filepath.Join(targetDir, "Log", ".legacy_migrated")
+	if prev, err := os.ReadFile(markerPath); err == nil && strings.TrimSpace(string(prev)) == stamp {
+		return false
+	}
+
+	omLogWriteMu.Lock()
+	defer omLogWriteMu.Unlock()
+
+	targetLogDir := filepath.Join(targetDir, "Log")
+	if err := os.MkdirAll(targetLogDir, 0o755); err != nil {
+		return false
+	}
+	_ = os.MkdirAll(filepath.Join(targetDir, "Received Files"), 0o755)
+
+	// Copy OM.db3 if target doesn't have one yet.
+	legacyOM := filepath.Join(legacyDir, "OM.db3")
+	targetOM := filepath.Join(targetDir, "OM.db3")
+	if _, err := os.Stat(targetOM); os.IsNotExist(err) {
+		if srcInfo, sErr := os.Stat(legacyOM); sErr == nil && !srcInfo.IsDir() {
+			_ = copyFileShared(legacyOM, targetOM)
+		}
+	}
+
+	targetLog := filepath.Join(targetLogDir, "OMLog.db3")
+	if !hasOMLogDB(targetDir) {
+		if err := copyFileShared(legacyLog, targetLog); err != nil {
+			return false
+		}
+		_ = os.WriteFile(markerPath, []byte(stamp), 0o644)
+		return true
+	}
+
+	// Target OMLog.db3 already exists (e.g. created by v0.13.22/v0.13.23 before
+	// migration existed): merge all missing monthly rows and starred rows from legacy.
+	merged := mergeOMLogDatabases(targetLog, legacyLog)
+	if merged >= 0 {
+		_ = os.WriteFile(markerPath, []byte(stamp), 0o644)
+	}
+	return merged > 0
+}
+
+func mergeOMLogDatabases(targetLogPath, legacyLogPath string) int {
+	targetDB, err := sql.Open("sqlite", targetLogPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return -1
+	}
+	defer targetDB.Close()
+	targetDB.SetMaxOpenConns(1)
+
+	insertedTotal := 0
+	snapErr := withDBSnapshot(legacyLogPath, "legacy_migrate", func(srcDB *sql.DB) error {
+		tables, err := listMonthTablesDesc(srcDB)
+		if err != nil {
+			return err
+		}
+		for _, tbl := range tables {
+			if err := ensureOMLogMonthTable(targetDB, tbl); err != nil {
+				continue
+			}
+			srcCols := listTableColumns(srcDB, tbl)
+			dstCols := listTableColumns(targetDB, tbl)
+			var common []string
+			msgIDIdx := -1
+			dateIdx, timeIdx, fromIdx, toIdx, bodyIdx := -1, -1, -1, -1, -1
+			for col := range srcCols {
+				low := strings.ToLower(col)
+				if low == "log_id" {
+					continue
+				}
+				if !dstCols[low] {
+					continue
+				}
+				switch low {
+				case "message_id":
+					msgIDIdx = len(common)
+				case "created_date":
+					dateIdx = len(common)
+				case "created_time":
+					timeIdx = len(common)
+				case "from_name":
+					fromIdx = len(common)
+				case "to_name":
+					toIdx = len(common)
+				case "message":
+					bodyIdx = len(common)
+				}
+				common = append(common, low)
+			}
+			if len(common) == 0 {
+				continue
+			}
+
+			existingIDs := make(map[string]bool)
+			existingFallback := make(map[string]bool)
+			if dstCols["message_id"] {
+				if rows, qErr := targetDB.Query(fmt.Sprintf(`SELECT COALESCE(message_id, ''), COALESCE(created_date, ''), COALESCE(created_time, ''), COALESCE(from_name, ''), COALESCE(to_name, ''), COALESCE(message, '') FROM "%s"`, tbl)); qErr == nil {
+					for rows.Next() {
+						var mid, dt, tm, fn, tn, body string
+						if rows.Scan(&mid, &dt, &tm, &fn, &tn, &body) == nil {
+							if m := strings.ToLower(strings.TrimSpace(mid)); m != "" {
+								existingIDs[m] = true
+							} else {
+								existingFallback[dt+"|"+tm+"|"+fn+"|"+tn+"|"+body] = true
+							}
+						}
+					}
+					_ = rows.Close()
+				}
+			}
+
+			quotedCols := make([]string, len(common))
+			placeholders := make([]string, len(common))
+			for i, c := range common {
+				quotedCols[i] = `"` + c + `"`
+				placeholders[i] = "?"
+			}
+			srcRows, qErr := srcDB.Query(fmt.Sprintf(`SELECT %s FROM "%s" ORDER BY log_id ASC`, strings.Join(quotedCols, ", "), tbl))
+			if qErr != nil {
+				continue
+			}
+			var pending [][]any
+			rawVals := make([]any, len(common))
+			scanPtrs := make([]any, len(common))
+			for i := range rawVals {
+				scanPtrs[i] = &rawVals[i]
+			}
+			asStr := func(v any) string {
+				switch t := v.(type) {
+				case nil:
+					return ""
+				case string:
+					return t
+				case []byte:
+					return string(t)
+				default:
+					return fmt.Sprint(t)
+				}
+			}
+			for srcRows.Next() {
+				if err := srcRows.Scan(scanPtrs...); err != nil {
+					continue
+				}
+				if msgIDIdx >= 0 {
+					if m := strings.ToLower(strings.TrimSpace(asStr(rawVals[msgIDIdx]))); m != "" {
+						if existingIDs[m] {
+							continue
+						}
+						existingIDs[m] = true
+					} else if dateIdx >= 0 && timeIdx >= 0 && fromIdx >= 0 && toIdx >= 0 && bodyIdx >= 0 {
+						fk := asStr(rawVals[dateIdx]) + "|" + asStr(rawVals[timeIdx]) + "|" + asStr(rawVals[fromIdx]) + "|" + asStr(rawVals[toIdx]) + "|" + asStr(rawVals[bodyIdx])
+						if existingFallback[fk] {
+							continue
+						}
+						existingFallback[fk] = true
+					}
+				}
+				rowCopy := make([]any, len(common))
+				for i, v := range rawVals {
+					if b, ok := v.([]byte); ok {
+						rowCopy[i] = string(b)
+					} else {
+						rowCopy[i] = v
+					}
+				}
+				pending = append(pending, rowCopy)
+			}
+			_ = srcRows.Close()
+
+			if len(pending) == 0 {
+				continue
+			}
+			tx, txErr := targetDB.Begin()
+			if txErr != nil {
+				continue
+			}
+			stmt, sErr := tx.Prepare(fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s)`, tbl, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", ")))
+			if sErr != nil {
+				_ = tx.Rollback()
+				continue
+			}
+			for _, row := range pending {
+				if _, err := stmt.Exec(row...); err == nil {
+					insertedTotal++
+				}
+			}
+			_ = stmt.Close()
+			_ = tx.Commit()
+		}
+
+		// Merge om_starred_messages if present in legacy DB.
+		srcStarCols := listTableColumns(srcDB, "om_starred_messages")
+		dstStarCols := listTableColumns(targetDB, "om_starred_messages")
+		if srcStarCols["message_id"] && dstStarCols["message_id"] {
+			existingStars := make(map[string]bool)
+			if rows, qErr := targetDB.Query(`SELECT COALESCE(message_id, '') FROM om_starred_messages`); qErr == nil {
+				for rows.Next() {
+					var mid string
+					if rows.Scan(&mid) == nil && strings.TrimSpace(mid) != "" {
+						existingStars[strings.ToLower(strings.TrimSpace(mid))] = true
+					}
+				}
+				_ = rows.Close()
+			}
+			var starCommon []string
+			starIDIdx := -1
+			for col := range srcStarCols {
+				if col == "log_id" || !dstStarCols[col] {
+					continue
+				}
+				if col == "message_id" {
+					starIDIdx = len(starCommon)
+				}
+				starCommon = append(starCommon, col)
+			}
+			if len(starCommon) > 0 && starIDIdx >= 0 {
+				qCols := make([]string, len(starCommon))
+				ph := make([]string, len(starCommon))
+				for i, c := range starCommon {
+					qCols[i] = `"` + c + `"`
+					ph[i] = "?"
+				}
+				if rows, qErr := srcDB.Query(fmt.Sprintf(`SELECT %s FROM om_starred_messages`, strings.Join(qCols, ", "))); qErr == nil {
+					rawVals := make([]any, len(starCommon))
+					scanPtrs := make([]any, len(starCommon))
+					for i := range rawVals {
+						scanPtrs[i] = &rawVals[i]
+					}
+					var pending [][]any
+					for rows.Next() {
+						if rows.Scan(scanPtrs...) != nil {
+							continue
+						}
+						mid := strings.ToLower(strings.TrimSpace(fmt.Sprint(rawVals[starIDIdx])))
+						if mid == "" || existingStars[mid] {
+							continue
+						}
+						existingStars[mid] = true
+						rowCopy := make([]any, len(starCommon))
+						for i, v := range rawVals {
+							if b, ok := v.([]byte); ok {
+								rowCopy[i] = string(b)
+							} else {
+								rowCopy[i] = v
+							}
+						}
+						pending = append(pending, rowCopy)
+					}
+					_ = rows.Close()
+					if len(pending) > 0 {
+						if tx, txErr := targetDB.Begin(); txErr == nil {
+							if stmt, sErr := tx.Prepare(fmt.Sprintf(`INSERT INTO om_starred_messages (%s) VALUES (%s)`, strings.Join(qCols, ", "), strings.Join(ph, ", "))); sErr == nil {
+								for _, row := range pending {
+									if _, err := stmt.Exec(row...); err == nil {
+										insertedTotal++
+									}
+								}
+								_ = stmt.Close()
+							}
+							_ = tx.Commit()
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if snapErr != nil {
+		return -1
+	}
+	return insertedTotal
+}
+
+func listTableColumns(db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info("%s")`, table))
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			cols[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+	}
+	return cols
 }
 
 // ensureOMLogMonthTable creates om_starred_messages and the monthly MYYYYMM table
