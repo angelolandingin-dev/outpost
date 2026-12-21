@@ -1820,6 +1820,9 @@ func fetchMonthsMessages(profileDir string, meta *MetadataCache, monthCount int)
 			resolveMessageIdentity(&messages[i], meta, selfName)
 		}
 		messages = dedupeOMLogFileRows(messages)
+		sort.SliceStable(messages, func(i, j int) bool {
+			return messageSortKey(messages[i]) < messageSortKey(messages[j])
+		})
 		return nil
 	})
 	return allTables, loadedTables, messages, err
