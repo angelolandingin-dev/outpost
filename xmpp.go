@@ -1147,6 +1147,11 @@ type rawMessage struct {
 	MType          string             `xml:"mtype,attr"`
 	IsHTML         string             `xml:"ishtml,attr"`
 	FileAttr       string             `xml:"file,attr"`
+	FI             string             `xml:"fi,attr"`
+	OffMsg         string             `xml:"offmsg,attr"`
+	SyncLog        string             `xml:"synclog,attr"`
+	GCKey          string             `xml:"gckey,attr"`
+	DName          string             `xml:"dname,attr"`
 	MTable         string             `xml:"mtable,attr"`
 	RM             string             `xml:"rm,attr"`
 	Priority       string             `xml:"priority,attr"`
@@ -2037,7 +2042,7 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		}
 	}
 
-	isRoom := rm.Type == "groupchat" || rm.Chatroom == "1" || strings.Contains(rm.From, "@conference.")
+	isRoom := rm.Type == "groupchat" || rm.Chatroom == "1" || strings.Contains(rm.From, "@conference.") || strings.TrimSpace(rm.GCKey) != ""
 	if !isRoom && strings.Contains(rm.From, "/") {
 		c.peerResMu.Lock()
 		c.peerResources[strings.ToLower(bareFrom)] = strings.TrimSpace(rm.From)
@@ -2257,6 +2262,9 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 	// For MUC groupchat, Output Messenger's server sends from='<roomBare>' and puts the sender's
 	// ServerUserID in attribute fu='<uid>' (or occasionally '/<nick>' on MUC resource).
 	senderName := jidLocalPart(rm.From)
+	if !isRoom && !isOutgoing && strings.TrimSpace(rm.DName) != "" {
+		senderName = strings.TrimSpace(rm.DName)
+	}
 	if isRoom {
 		if idx := strings.IndexByte(rm.From, '/'); idx != -1 && idx+1 < len(rm.From) {
 			senderName = strings.TrimSpace(rm.From[idx+1:])
@@ -2303,6 +2311,16 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 	srvID, _ := strconv.ParseInt(jidLocalPart(peerJID), 10, 64)
 	rsidVal, _ := strconv.ParseInt(strings.TrimSpace(rm.RSID), 10, 64)
 
+	isSync := rm.SyncLog == "1" || rm.Cmd == "11" || rm.Cmd == "62"
+	isOffMsg := rm.OffMsg == "1"
+	isHistorical := isBacklog || (isSync && !isOffMsg)
+	isUnread := !isOutgoing && !isRoom
+	if isOffMsg {
+		isUnread = !isOutgoing
+	} else if isHistorical {
+		isUnread = false
+	}
+
 	msg := Message{
 		Table:             "M" + msgTime.Format("200601"),
 		LogID:             nextLiveLogID(),
@@ -2317,7 +2335,7 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		IsChatroom:        isRoom,
 		IsOutgoing:        isOutgoing,
 		IsHTML:            rm.IsHTML == "1",
-		IsFile:            rm.FileAttr == "1",
+		IsFile:            rm.FileAttr == "1" || rm.FI == "1",
 		MessageID:         msgID,
 		ReplyMessageID:    replyID,
 		Message:           body,
@@ -2328,15 +2346,19 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		IsServerDelivered: isOutgoing,
 		RemoteServerID:    rsidVal,
 		VotedUsers:        strings.TrimSpace(rm.VM),
-		IsUnread:          !isOutgoing && !isRoom,
+		IsUnread:          isUnread,
 	}
 	if isOutgoing {
 		msg.Type = "S"
 	}
 	if isRoom {
 		roomKey := bareFrom
-		if !strings.Contains(roomKey, "@conference.") && strings.Contains(bareTo, "@conference.") {
-			roomKey = bareTo
+		if !strings.Contains(roomKey, "@conference.") {
+			if gk := bareJID(strings.TrimSpace(rm.GCKey)); strings.Contains(gk, "@conference.") {
+				roomKey = gk
+			} else if strings.Contains(bareTo, "@conference.") {
+				roomKey = bareTo
+			}
 		}
 		msg.ChatKey = roomKey
 		msg.GroupChatKey = roomKey
@@ -2346,8 +2368,8 @@ func (c *XMPPClient) handleMessage(rm rawMessage) {
 		}
 	}
 
-	// Send delivery receipt back for live incoming DMs (skip for historical backlog)
-	if !msg.IsOutgoing && !isRoom && !isBacklog && msgID != "" {
+	// Send delivery receipt back for live incoming DMs (skip for historical/synced backlog)
+	if !msg.IsOutgoing && !isRoom && !isBacklog && !isSync && msgID != "" {
 		_ = c.sendRaw(fmt.Sprintf(
 			`<message to='%s' from='%s' type='chat'><x xmlns='jabber:x:event'><delivered/><id>%s</id></x></message>`,
 			xmlEscape(bareFrom), xmlEscape(c.myJID), xmlEscape(msgID),
@@ -3029,7 +3051,21 @@ func (c *XMPPClient) RequestStarredSync(lastMsgID, lastUTC string) error {
 	return c.sendRaw(fmt.Sprintf(`<message %s/>`, attrs))
 }
 
+// RequestOfflineMessages sends CAD.NoUpdateClient (mt=5 cmd=52), which triggers
+// CSConnection.RequestOfflineMessage -> CAD.OfflineMsg (cmd=10) on the official
+// Output Messenger server to flush queued om_offline_message rows and offline files.
+func (c *XMPPClient) RequestOfflineMessages() error {
+	return c.sendRaw(fmt.Sprintf(
+		`<message type='custom' from='%s' mt='5' cmd='52'/>`,
+		xmlEscape(c.myJID),
+	))
+}
+
 func (c *XMPPClient) RequestBacklogSync(lastMsgID, lastUTC string, days int) error {
+	return c.RequestBacklogSyncWithAMID(lastMsgID, "", lastUTC, days)
+}
+
+func (c *XMPPClient) RequestBacklogSyncWithAMID(lastMsgID, amid, lastUTC string, days int) error {
 	if days <= 0 {
 		days = 3
 	}
@@ -3039,6 +3075,9 @@ func (c *XMPPClient) RequestBacklogSync(lastMsgID, lastUTC string, days int) err
 		// here because the official server treats its presence as count-only.
 		if strings.TrimSpace(lastMsgID) != "" {
 			attrs += fmt.Sprintf(` mid='%s'`, xmlEscape(strings.TrimSpace(lastMsgID)))
+			if strings.TrimSpace(amid) != "" {
+				attrs += fmt.Sprintf(` amid='%s'`, xmlEscape(strings.TrimSpace(amid)))
+			}
 			if strings.TrimSpace(lastUTC) != "" {
 				attrs += fmt.Sprintf(` tdt='%s'`, xmlEscape(strings.TrimSpace(lastUTC)))
 			} else {
@@ -3051,6 +3090,24 @@ func (c *XMPPClient) RequestBacklogSync(lastMsgID, lastUTC string, days int) err
 	} else {
 		// Server-side chat log storage is off: fetch the offline message queue only.
 		attrs += ` offline='1'`
+	}
+	return c.sendRaw(fmt.Sprintf(`<message %s/>`, attrs))
+}
+
+// RequestChatroomBacklogSync mirrors Output Messenger's ChatRoom.RequestChatroomMessage
+// (mt=15, chatroom='1', synclog='1', mid='roomKey|lastMsgID|amid|lastUTC;...'),
+// omitting mcnt so the official server streams missed/offline room messages.
+func (c *XMPPClient) RequestChatroomBacklogSync(roomSpecs string, rsid int64) error {
+	roomSpecs = strings.TrimSpace(roomSpecs)
+	if roomSpecs == "" {
+		return nil
+	}
+	attrs := fmt.Sprintf(
+		`id='%s' type='custom' from='%s' mt='15' chatroom='1' synclog='1' mid='%s'`,
+		xmlEscape(generateMessageID()), xmlEscape(c.myJID), xmlEscape(roomSpecs),
+	)
+	if rsid > 0 {
+		attrs += fmt.Sprintf(` rsid='%d'`, rsid)
 	}
 	return c.sendRaw(fmt.Sprintf(`<message %s/>`, attrs))
 }
