@@ -4027,18 +4027,54 @@ func (a *App) RefreshNow() BootstrapData {
 }
 
 func (a *App) SyncBacklog(days int) error {
+	if days <= 0 {
+		days = 3
+	}
 	a.mu.RLock()
 	client := a.xmpp
 	connected := a.status.Connected
 	var lastMsgID, lastUTC, lastStarID, lastStarUTC string
+	var dmRecentIDs []string
+	type roomCursor struct {
+		lastID  string
+		ids     []string
+		lastUTC string
+	}
+	roomCursors := make(map[string]*roomCursor)
 	for i := len(a.messages) - 1; i >= 0; i-- {
 		m := a.messages[i]
-		if strings.TrimSpace(m.MessageID) != "" {
-			lastMsgID = strings.TrimSpace(m.MessageID)
-			if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
-				lastUTC = parsed.UTC().Format("2006-01-02 15:04:05")
+		mid := strings.TrimSpace(m.MessageID)
+		if mid == "" {
+			continue
+		}
+		if !m.IsChatroom {
+			if lastMsgID == "" {
+				lastMsgID = mid
+				if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
+					lastUTC = parsed.UTC().Format("2006-01-02 15:04:05")
+				}
 			}
-			break
+			if len(dmRecentIDs) < 5 {
+				dmRecentIDs = append(dmRecentIDs, mid)
+			}
+		} else {
+			rk := strings.ToLower(bareJID(strings.TrimSpace(m.GroupChatKey)))
+			if rk == "" {
+				rk = strings.ToLower(bareJID(strings.TrimSpace(m.ChatKey)))
+			}
+			if rk != "" {
+				rc := roomCursors[rk]
+				if rc == nil {
+					rc = &roomCursor{lastID: mid}
+					if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", m.Date+" "+m.Time, time.Local); err == nil {
+						rc.lastUTC = parsed.UTC().Format("2006-01-02 15:04:05")
+					}
+					roomCursors[rk] = rc
+				}
+				if len(rc.ids) < 5 {
+					rc.ids = append(rc.ids, mid)
+				}
+			}
 		}
 	}
 	for i := len(a.messages) - 1; i >= 0; i-- {
@@ -4051,13 +4087,50 @@ func (a *App) SyncBacklog(days int) error {
 			break
 		}
 	}
+	// Build per-RSID chatroom backlog specs matching ChatRoom.RequestChatroomMessage.
+	roomsByRSID := make(map[int64][]string)
+	if a.meta != nil {
+		fallbackUTC := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02 15:04:05")
+		seenRoom := make(map[string]bool)
+		for _, r := range a.meta.Chatrooms {
+			rk := bareJID(strings.TrimSpace(r.Key))
+			if rk == "" {
+				rk = bareJID(strings.TrimSpace(r.NewKey))
+			}
+			low := strings.ToLower(rk)
+			if low == "" || seenRoom[low] || isLeftRoomKey(a.config.LeftRooms, rk) {
+				continue
+			}
+			seenRoom[low] = true
+			var rsid int64
+			if r.IsRemoteServer && r.RemoteServerID > 0 {
+				rsid = r.RemoteServerID
+			}
+			if rc := roomCursors[low]; rc != nil && rc.lastID != "" {
+				t := rc.lastUTC
+				if t == "" {
+					t = fallbackUTC
+				}
+				roomsByRSID[rsid] = append(roomsByRSID[rsid], fmt.Sprintf("%s|%s|%s|%s", rk, rc.lastID, strings.Join(rc.ids, ","), t))
+			} else {
+				roomsByRSID[rsid] = append(roomsByRSID[rsid], fmt.Sprintf("%s|||%s", rk, fallbackUTC))
+			}
+		}
+	}
 	a.mu.RUnlock()
 	if client == nil || !connected {
 		return nil
 	}
+	_ = client.RequestOfflineMessages()
 	_ = client.RequestStarredSync(lastStarID, lastStarUTC)
 	a.requestReadStateSync(client)
-	return client.RequestBacklogSync(lastMsgID, lastUTC, days)
+	err := client.RequestBacklogSyncWithAMID(lastMsgID, strings.Join(dmRecentIDs, ","), lastUTC, days)
+	for rsid, specs := range roomsByRSID {
+		if len(specs) > 0 {
+			_ = client.RequestChatroomBacklogSync(strings.Join(specs, ";"), rsid)
+		}
+	}
+	return err
 }
 
 func pruneStarredKeys(keys []string) []string {
