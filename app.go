@@ -867,7 +867,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	a.mu.RLock()
 	preferredProfileDir = a.config.ProfileDir
 	a.mu.RUnlock()
-	profileDir := resolveLoginProfileDir(preferredProfileDir, accountUserID)
+	profileDir, migratedLegacy := resolveLoginProfileDirForUser(preferredProfileDir, accountUserID, username)
 
 	nowStr := time.Now().Format("15:04:05")
 	a.mu.Lock()
@@ -922,7 +922,7 @@ func (a *App) Login(host string, port int, username, password string, remember b
 	}
 	a.status.PersonalMessage = a.config.PersonalMessage
 	a.status.ServerAddr = fmt.Sprintf("%s:%d", host, port)
-	needHistoryReload := len(a.messages) == 0 || prevProfileDir == "" || !strings.EqualFold(prevProfileDir, profileDir) || !strings.EqualFold(prevUsername, username)
+	needHistoryReload := migratedLegacy || len(a.messages) == 0 || prevProfileDir == "" || !strings.EqualFold(prevProfileDir, profileDir) || !strings.EqualFold(prevUsername, username)
 	monthCount := a.monthsToLoad
 	a.mu.Unlock()
 
